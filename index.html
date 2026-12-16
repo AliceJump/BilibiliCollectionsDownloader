@@ -6,8 +6,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>B 站收藏集下载器</title>
 
-    <!-- API_BASE 与静态资源版本号：自动兼容任意反向代理子路径（如 /bili、/tools/bili） -->
+    <!-- 主题预初始化（防首屏闪烁）与 API_BASE / 资源版本号 -->
     <script>
+        (function () {
+            try {
+                var saved = localStorage.getItem("bili_theme");
+                var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+                var resolved = (saved === "dark" || saved === "light") ? saved : (prefersDark ? "dark" : "light");
+                document.documentElement.setAttribute("data-theme", resolved);
+            } catch (_) { }
+        })();
         window.API_BASE = (function () {
             var p = location.pathname.replace(/\/index\.html$/i, "").replace(/\/+$/, "");
             return p === "" ? "" : p;
@@ -18,7 +26,7 @@
         }
     </script>
 
-    <!-- CSS：通过 API_BASE + 确定性内容哈希加载，兼顾反代路径与边缘缓存命中 -->
+    <!-- CSS：通过 API_BASE + 确定性内容哈希加载 -->
     <script>
         (function () {
             var css = document.createElement('link');
@@ -42,14 +50,22 @@
 </head>
 
 <body>
-    <!-- ─── 浮动收藏按钮 + 弹出面板 ─── -->
-    <button class="fav-btn" id="fav-btn" onclick="toggleFavorites()" title="收藏页">★</button>
+    <!-- ─── 右下角统一悬浮工具栈（弹性排布，彻底消除重叠遮挡） ─── -->
+    <div class="fab-dock" id="fab-dock">
+        <button class="back-top" id="back-top" type="button" onclick="window.scrollTo({top:0,behavior:'smooth'})" title="回到顶部">↑</button>
+        <button class="fav-btn" id="fav-btn" type="button" onclick="toggleFavorites()" title="收藏夹">★</button>
+        <button class="fab-btn fab-dl" id="btn-dl-all" type="button" onclick="toggleDownload()" title="打包下载全部" style="display:none;">⬇️</button>
+        <button class="fab-btn" id="scan-fab" type="button" onclick="toggleScan()" title="批量扫描 act_id">🔎</button>
+        <button class="hist-btn" id="hist-btn" type="button" onclick="toggleHistory()" title="查询历史">📋</button>
+    </div>
+
+    <!-- ─── 收藏弹出面板 ─── -->
     <div class="fav-panel" id="fav-panel">
         <div class="fav-panel-header">
-            <span>★ 收藏页</span>
+            <span>★ 收藏夹</span>
             <div class="fav-panel-actions">
-                <button class="fav-panel-clear" onclick="clearFavorites()" title="清空收藏">🗑️</button>
-                <button class="fav-panel-close" onclick="toggleFavorites()" title="关闭">✕</button>
+                <button class="fav-panel-clear hold-clear-btn" id="btn-clear-fav" type="button" title="长按清空全部收藏">🗑️ 清空</button>
+                <button class="fav-panel-close" type="button" onclick="toggleFavorites()" title="关闭">✕</button>
             </div>
         </div>
         <div class="fav-panel-body" id="favorites-list">
@@ -58,14 +74,13 @@
     </div>
     <div class="fav-overlay" id="fav-overlay" onclick="toggleFavorites()"></div>
 
-    <!-- ─── 浮动历史按钮 + 弹出面板 ─── -->
-    <button class="hist-btn" id="hist-btn" onclick="toggleHistory()" title="查询历史">📋</button>
+    <!-- ─── 历史弹出面板 ─── -->
     <div class="hist-panel" id="hist-panel">
         <div class="hist-panel-header">
             <span>📋 查询历史</span>
             <div class="hist-panel-actions">
-                <button class="hist-panel-clear" onclick="clearHistory()" title="清空历史">🗑️</button>
-                <button class="hist-panel-close" onclick="toggleHistory()" title="关闭">✕</button>
+                <button class="hist-panel-clear hold-clear-btn" id="btn-clear-hist" type="button" title="长按清空全部历史">🗑️ 清空</button>
+                <button class="hist-panel-close" type="button" onclick="toggleHistory()" title="关闭">✕</button>
             </div>
         </div>
         <div class="hist-panel-body" id="history-list">
@@ -75,12 +90,11 @@
     <div class="hist-overlay" id="hist-overlay" onclick="toggleHistory()"></div>
 
     <!-- ─── 批量扫描浮窗 ─── -->
-    <button class="fab-btn" id="scan-fab" onclick="toggleScan()" title="批量扫描 act_id">🔎</button>
     <div class="fab-panel" id="scan-panel">
         <div class="fab-panel-header">
             <span>🔎 批量扫描 act_id</span>
             <div class="fab-panel-actions">
-                <button class="fab-panel-btn" onclick="toggleScan()" title="关闭">✕</button>
+                <button class="fab-panel-btn" type="button" onclick="toggleScan()" title="关闭">✕</button>
             </div>
         </div>
         <div class="fab-panel-body">
@@ -90,13 +104,13 @@
                 <span class="scan-sep">—</span>
                 <input type="number" id="scan-end" class="scan-input" placeholder="结束" min="1" />
             </div>
-            <div style="font-size:11px;color:var(--sub);margin:4px 0 8px;">间隔 0.5~1.5s ｜ ⚠️ 需要 Cookie</div>
+            <div style="font-size:11px;color:var(--sub);margin:4px 0 8px;">间隔 0.5~1.5s ｜ ⚠️ 需要服务端配置 Cookie</div>
             <div style="display:flex;gap:6px;margin-bottom:10px;">
-                <button class="btn btn-primary" id="btn-scan" onclick="startBatchScan()"
+                <button class="btn btn-primary" id="btn-scan" type="button" onclick="startBatchScan()"
                     style="font-size:12px;padding:7px 16px;">🚀 开始扫描</button>
-                <button class="btn btn-ghost" id="btn-scan-stop" onclick="stopBatchScan()"
+                <button class="btn btn-ghost" id="btn-scan-stop" type="button" onclick="stopBatchScan()"
                     style="display:none;font-size:12px;padding:7px 16px;">⏹ 停止</button>
-                <button class="btn btn-green" onclick="loadAvailableActIds()"
+                <button class="btn btn-green" type="button" onclick="loadAvailableActIds()"
                     style="font-size:12px;padding:7px 12px;">加载记录</button>
             </div>
             <div class="scan-row" style="margin-bottom:8px;">
@@ -104,7 +118,7 @@
                 <input type="number" id="scan-preview-start" class="scan-input" placeholder="起始" min="1" />
                 <input type="number" id="scan-preview-count" class="scan-input scan-input-sm" placeholder="数量" min="1"
                     value="20" />
-                <button class="btn btn-primary" id="btn-preview-scan" onclick="startPreviewScan()"
+                <button class="btn btn-primary" id="btn-preview-scan" type="button" onclick="startPreviewScan()"
                     style="font-size:12px;padding:7px 12px;">预览扫描</button>
             </div>
             <div class="scan-hint" id="scan-hint" style="font-size:11px;"></div>
@@ -119,16 +133,12 @@
     </div>
     <div class="fab-overlay" id="scan-overlay" onclick="toggleScan()"></div>
 
-    <!-- ─── 浮动下载按钮 ─── -->
-    <button class="fab-btn fab-dl" id="btn-dl-all" onclick="toggleDownload()" title="下载"
-        style="display:none;">⬇️</button>
-
     <!-- ─── 下载浮窗 ─── -->
     <div class="fab-panel" id="dl-panel">
         <div class="fab-panel-header">
-            <span>⬇️ 下载资源</span>
+            <span>⬇️ 打包下载全部合集</span>
             <div class="fab-panel-actions">
-                <button class="fab-panel-btn" onclick="toggleDownload()" title="关闭">✕</button>
+                <button class="fab-panel-btn" type="button" onclick="toggleDownload()" title="关闭">✕</button>
             </div>
         </div>
         <div class="fab-panel-body">
@@ -141,15 +151,36 @@
                 </div>
             </div>
             <div id="dl-panel-status" style="font-size:11px;color:var(--sub);margin-bottom:8px;min-height:16px;"></div>
-            <button class="btn btn-green" onclick="downloadAll()"
-                style="width:100%;padding:10px;font-size:13px;justify-content:center;">⬇️ 开始下载</button>
+            <button class="btn btn-green" type="button" onclick="downloadAll()"
+                style="width:100%;padding:10px;font-size:13px;justify-content:center;">⬇️ 开始打包 ZIP</button>
         </div>
     </div>
     <div class="fab-overlay" id="dl-overlay" onclick="toggleDownload()"></div>
 
-    <!-- ─── 顶部进度通知 ─── -->
+    <!-- ─── 顶部进度胶囊通知（下载进度用） ─── -->
     <div class="top-notice" id="top-notice">
         <div class="top-notice-text" id="top-notice-text"></div>
+        <div class="top-notice-bar-wrap" id="top-notice-bar-wrap" style="display:none;">
+            <div class="top-notice-bar" id="top-notice-bar"></div>
+        </div>
+    </div>
+
+    <!-- ─── 高清灯箱预览（Lightbox） ─── -->
+    <div class="lightbox-overlay" id="lightbox-overlay" aria-hidden="true">
+        <div class="lightbox-topbar">
+            <div class="lightbox-meta">
+                <span class="lightbox-title" id="lightbox-title"></span>
+                <span class="lightbox-sub" id="lightbox-sub"></span>
+            </div>
+            <div class="lightbox-actions">
+                <button class="lightbox-btn" id="lightbox-fav" type="button" title="收藏此卡">★ 收藏</button>
+                <button class="lightbox-btn lightbox-btn-primary" id="lightbox-dl" type="button" title="下载当前资源">⬇ 下载</button>
+                <button class="lightbox-btn lightbox-close" id="lightbox-close" type="button" title="关闭 (Esc)">✕</button>
+            </div>
+        </div>
+        <button class="lightbox-nav lightbox-prev" id="lightbox-prev" type="button" title="上一张 (←)">‹</button>
+        <div class="lightbox-stage" id="lightbox-stage"></div>
+        <button class="lightbox-nav lightbox-next" id="lightbox-next" type="button" title="下一张 (→)">›</button>
     </div>
 
     <!-- ─── 主内容 ─── -->
@@ -157,35 +188,37 @@
         <div class="logo">📦</div>
         <div>
             <h1>B 站收藏集下载器</h1>
-            <div class="sub">输入 act_id 或点击右下角 📋 查看查询历史</div>
+            <div class="sub">支持 act_id / 链接 / 活动名搜索 / 全局 Ctrl+V 粘贴二维码</div>
         </div>
-        <a class="header-github" href="https://github.com/AliceJump/BilibiliCollectionsDownloader" target="_blank"
-            rel="noopener" title="GitHub 仓库">
-            <svg width="24" height="24" viewBox="0 0 16 16" fill="currentColor">
-                <path
-                    d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" />
-            </svg>
-        </a>
+        <div class="header-tools">
+            <button class="theme-toggle-btn" id="theme-toggle" type="button" onclick="toggleTheme()" title="切换浅色 / 深色主题">🌙</button>
+            <a class="header-github" href="https://github.com/AliceJump/BilibiliCollectionsDownloader" target="_blank"
+                rel="noopener" title="GitHub 仓库">
+                <svg width="22" height="22" viewBox="0 0 16 16" fill="currentColor">
+                    <path
+                        d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" />
+                </svg>
+            </a>
+        </div>
     </header>
 
     <div class="wrap">
         <!-- ─── Input card (tabbed) ─── -->
         <div class="card">
             <div class="card-tabs">
-                <div class="card-tab active" data-tab="actid" onclick="switchInputTab('actid')">🔢 act_id</div>
-                <div class="card-tab" data-tab="qr" onclick="switchInputTab('qr')">📷 二维码</div>
+                <div class="card-tab active" data-tab="actid" onclick="switchInputTab('actid')">🔢 智能输入 / act_id</div>
                 <div class="card-tab" data-tab="search" onclick="switchInputTab('search')">🔎 搜索活动名</div>
+                <div class="card-tab" data-tab="qr" onclick="switchInputTab('qr')">📷 二维码</div>
             </div>
 
-            <!-- Tab: act_id input -->
+            <!-- Tab: act_id / smart input -->
             <div class="card-tab-content active" id="tab-actid">
                 <div class="id-row">
-                    <input type="text" id="act-id-input" placeholder="输入 act_id，例：13688" />
+                    <input type="text" id="act-id-input" placeholder="输入 act_id、分享链接 / b23 短链，或直接输入活动名按回车搜索…" autocomplete="off" />
                 </div>
                 <div class="hint">
-                    💡 支持多个 act_id，用英文逗号分隔，例：<code>112727,112728,112729</code><br />
-                    也可粘贴含 <code>act_id</code> 的完整链接、b23.tv 短链接、<br />
-                    或 <code>blackboard/activity?type=dlc&id=xxx</code> 格式的活动链接。
+                    💡 支持多个 <code>act_id</code> 逗号分隔（例：<code>111106, 109857</code>）、完整链接或 b23.tv 短链；<br />
+                    直接输入中文关键词按回车会自动搜索收藏集，任意界面按 <code>Ctrl+V</code> 可直接粘贴二维码截图识别。
                 </div>
             </div>
 
@@ -195,7 +228,7 @@
                     <input type="file" id="qr-input" accept="image/*" multiple />
                     <div class="icon">🖼️</div>
                     <p>
-                        点击选择或拖放二维码图片<br /><small>支持 JPG / PNG，可多选；识别成功后自动填入 act_id 并查询</small>
+                        点击选择、拖放或直接 <code>Ctrl+V</code> 粘贴二维码图片<br /><small>支持 JPG / PNG，可多选；识别成功后自动填入 act_id 并查询</small>
                     </p>
                 </div>
                 <div class="qr-thumbs" id="qr-thumbs"></div>
@@ -219,25 +252,25 @@
                 </div>
             </div>
 
-            <!-- Options (always visible) -->
+            <!-- Options (always visible, toggles re-filter loaded results immediately) -->
             <div class="opts-row">
-                <span class="opts-label">下载内容：</span>
+                <span class="opts-label">包含资源：</span>
                 <div class="chk-grp">
-                    <label class="chk-label"><input type="checkbox" id="opt-img" checked /> 🖼️ 图片</label>
-                    <label class="chk-label"><input type="checkbox" id="opt-vid" checked /> 🎬 无水印视频</label>
-                    <label class="chk-label"><input type="checkbox" id="opt-wm" checked /> 💧 带水印视频</label>
+                    <label class="chk-label"><input type="checkbox" id="opt-img" checked onchange="onMediaOptionChange()" /> 🖼️ 图片</label>
+                    <label class="chk-label"><input type="checkbox" id="opt-vid" checked onchange="onMediaOptionChange()" /> 🎬 无水印视频</label>
+                    <label class="chk-label"><input type="checkbox" id="opt-wm" checked onchange="onMediaOptionChange()" /> 💧 带水印视频</label>
                 </div>
             </div>
 
             <div class="actions">
                 <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                    <button class="btn btn-primary" id="btn-start" onclick="startFetch()">
+                    <button class="btn btn-primary" id="btn-start" type="button" onclick="startFetch()">
                         🚀 获取下载链接
                     </button>
-                    <button class="btn btn-share" id="btn-share" onclick="doShare()">
+                    <button class="btn btn-share" id="btn-share" type="button" onclick="doShare()">
                         🔗 分享
                     </button>
-                    <button class="btn btn-ghost" id="btn-clear" onclick="clearAll()">🗑️ 清空</button>
+                    <button class="btn btn-ghost" id="btn-clear" type="button" onclick="clearAll()">🗑️ 清空</button>
                 </div>
             </div>
         </div>
@@ -256,9 +289,9 @@
             <div id="alerts"></div>
             <div id="results-body"></div>
             <div class="pagination" id="pagination" style="display:none;">
-                <button class="btn btn-ghost" id="btn-page-prev" onclick="prevPage()" disabled>◀ 上一页</button>
+                <button class="btn btn-ghost" id="btn-page-prev" type="button" onclick="prevPage()" disabled>◀ 上一页</button>
                 <span class="page-info" id="page-info">第 1 页</span>
-                <button class="btn btn-primary" id="btn-page-next" onclick="nextPage()">下一页 ▶</button>
+                <button class="btn btn-primary" id="btn-page-next" type="button" onclick="nextPage()">下一页 ▶</button>
             </div>
         </div>
     </div>
@@ -277,11 +310,8 @@
         </a>
     </footer>
 
-    <!-- Toast 提示 -->
-    <div class="toast" id="toast"></div>
-
-    <!-- 回到顶部 -->
-    <div class="back-top" id="back-top" onclick="window.scrollTo({top:0,behavior:'smooth'})" title="回到顶部">↑</div>
+    <!-- 兼容保留的 Toast 节点（统一映射至顶部通知胶囊） -->
+    <div class="toast" id="toast" style="display:none;"></div>
 
     <!-- 主应用 JS：通过 API_BASE + 确定性内容哈希加载 -->
     <script>

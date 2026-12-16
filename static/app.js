@@ -163,40 +163,148 @@ function toggleCardFavorite(coll, card) {
     renderFavorites();
 }
 
+function removeCollectionFavorite(actId) {
+    var data = getFavorites();
+    data.collections = data.collections.filter(function (item) {
+        return String(item.act_id) !== String(actId);
+    });
+    saveFavorites(data);
+    renderFavorites();
+    syncFavoriteButtonsOnPage();
+}
+
+function removeCardFavorite(actId, cardName) {
+    var data = getFavorites();
+    data.cards = data.cards.filter(function (item) {
+        return !(String(item.act_id) === String(actId) && item.card_name === cardName);
+    });
+    saveFavorites(data);
+    renderFavorites();
+    syncFavoriteButtonsOnPage();
+}
+
+function syncFavoriteButtonsOnPage() {
+    document.querySelectorAll("[data-fav-coll]").forEach(function (btn) {
+        var aid = btn.getAttribute("data-fav-coll");
+        btn.classList.toggle("active", isCollectionFavorite(aid));
+    });
+    document.querySelectorAll("[data-fav-card]").forEach(function (btn) {
+        var aid = btn.getAttribute("data-fav-act");
+        var cname = btn.getAttribute("data-fav-card");
+        btn.classList.toggle("active", isCardFavorite(aid, cname));
+    });
+}
+
 function clearFavorites() {
     localStorage.removeItem("bili_favorites");
     renderFavorites();
+    syncFavoriteButtonsOnPage();
+    showNotice("已清空全部收藏", "ok");
 }
 
 function renderFavorites() {
     var list = document.getElementById("favorites-list");
     if (!list) return;
     var data = getFavorites();
-    var html = "";
+    list.innerHTML = "";
+
+    if (!data.collections.length && !data.cards.length) {
+        list.innerHTML = '<div class="hist-empty">暂无收藏（点击合集或卡牌上的 ★ 即可收藏）</div>';
+        return;
+    }
+
     if (data.collections.length) {
-        html += '<div class="fav-section-title">活动收藏</div>';
-        html += data.collections.map(function (item) {
-            return '<div class="fav-item" onclick="historyQuery(\'' + escHtml(String(item.act_id)) + '\')">' +
-                '<div class="fav-item-name">' + escHtml(item.name || item.act_id) + '</div>' +
-                '<div class="fav-item-meta">act_id: ' + escHtml(String(item.act_id)) + '</div>' +
-                '</div>';
-        }).join("");
+        var sec1 = document.createElement("div");
+        sec1.className = "fav-section-title";
+        sec1.textContent = "活动收藏 (" + data.collections.length + ")";
+        list.appendChild(sec1);
+
+        data.collections.forEach(function (item) {
+            var row = document.createElement("div");
+            row.className = "fav-item";
+            row.onclick = function () {
+                closeFloatingPanels();
+                historyQuery(String(item.act_id));
+            };
+
+            var body = document.createElement("div");
+            body.className = "fav-item-body";
+            body.innerHTML =
+                '<div class="fav-item-name">' + escHtml(item.name || String(item.act_id)) + "</div>" +
+                '<div class="fav-item-meta">act_id: ' + escHtml(String(item.act_id)) + "</div>";
+
+            var delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "hist-item-del";
+            delBtn.title = "取消收藏";
+            delBtn.textContent = "✕";
+            delBtn.onclick = function (e) {
+                e.stopPropagation();
+                removeCollectionFavorite(item.act_id);
+            };
+
+            row.appendChild(body);
+            row.appendChild(delBtn);
+            list.appendChild(row);
+        });
     }
+
     if (data.cards.length) {
-        html += '<div class="fav-section-title">卡片收藏</div>';
-        html += data.cards.map(function (item) {
-            var firstUrl = item.urls && item.urls[0] ? item.urls[0].url : "";
-            var openHref = firstUrl
-                ? (API_BASE + "/api/proxy_img?url=" + encodeURIComponent(firstUrl))
-                : "";
-            return '<div class="fav-item">' +
-                '<div class="fav-item-name">' + escHtml(item.card_name || "unnamed") + '</div>' +
-                '<div class="fav-item-meta">' + escHtml(item.collection_name || "未知合集") + ' · act_id: ' + escHtml(String(item.act_id)) + '</div>' +
-                (openHref ? '<a class="fav-item-link" href="' + escHtml(openHref) + '" target="_blank" rel="noopener" onclick="event.stopPropagation()">打开资源</a>' : '') +
-                '</div>';
-        }).join("");
+        var sec2 = document.createElement("div");
+        sec2.className = "fav-section-title";
+        sec2.textContent = "卡片收藏 (" + data.cards.length + ")";
+        list.appendChild(sec2);
+
+        data.cards.forEach(function (item) {
+            var urls = Array.isArray(item.urls) ? item.urls : [];
+            var imgEntry = urls.find(function (u) { return u && u.type === "dl-a-img" && u.url; });
+            var firstEntry = urls[0] || null;
+            // 视频绝不走服务器代理，只有图片才走 /api/proxy_img
+            var openHref = "";
+            if (firstEntry && firstEntry.url) {
+                openHref = firstEntry.type === "dl-a-img"
+                    ? (API_BASE + "/api/proxy_img?url=" + encodeURIComponent(firstEntry.url))
+                    : firstEntry.url;
+            }
+
+            var row = document.createElement("div");
+            row.className = "fav-item";
+            row.onclick = function () {
+                closeFloatingPanels();
+                historyQuery(String(item.act_id));
+            };
+
+            if (imgEntry) {
+                var thumb = document.createElement("img");
+                thumb.className = "fav-thumb";
+                thumb.loading = "lazy";
+                thumb.src = API_BASE + "/api/proxy_img?url=" + encodeURIComponent(imgEntry.url);
+                thumb.alt = item.card_name || "";
+                row.appendChild(thumb);
+            }
+
+            var body = document.createElement("div");
+            body.className = "fav-item-body";
+            body.innerHTML =
+                '<div class="fav-item-name">' + escHtml(item.card_name || "unnamed") + "</div>" +
+                '<div class="fav-item-meta">' + escHtml(item.collection_name || "未知合集") + " · act_id: " + escHtml(String(item.act_id)) + "</div>" +
+                (openHref ? '<a class="fav-item-link" href="' + escHtml(openHref) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">打开原资源 ↗</a>' : "");
+
+            var delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "hist-item-del";
+            delBtn.title = "取消收藏";
+            delBtn.textContent = "✕";
+            delBtn.onclick = function (e) {
+                e.stopPropagation();
+                removeCardFavorite(item.act_id, item.card_name);
+            };
+
+            row.appendChild(body);
+            row.appendChild(delBtn);
+            list.appendChild(row);
+        });
     }
-    list.innerHTML = html || '<div class="hist-empty">暂无收藏</div>';
 }
 
 function renderHistory() {
@@ -259,23 +367,10 @@ function parseActIds(raw) {
 }
 
 /* ============================================================
-   Toast notification
+   Toast notification (统一走顶部胶囊通知，不遮挡屏幕中心)
    ============================================================ */
-var toastTimer = null;
-
 function showToast(message, isError) {
-    var el = document.getElementById("toast");
-    if (!el) return;
-    if (toastTimer) { clearTimeout(toastTimer); el.classList.remove("show", "error"); }
-    el.textContent = message;
-    if (isError) el.classList.add("error"); else el.classList.remove("error");
-    // Force reflow
-    void el.offsetWidth;
-    el.classList.add("show");
-    toastTimer = setTimeout(function () {
-        el.classList.remove("show", "error");
-        toastTimer = null;
-    }, 2200);
+    showNotice(escHtml(String(message || "")), isError ? "err" : "ok");
 }
 
 /* ============================================================
@@ -1178,12 +1273,15 @@ function prevPage() {
    Append a single collection block to container
    ============================================================ */
 function appendSingleBlock(container, coll) {
-    if (!coll || !coll.cards || !coll.cards.length) return;
+    if (!coll || !coll.cards) return;
 
     const block = document.createElement("div");
     block.className = "coll-block card";
 
-    // ── Header ──
+    // ── Header Row (左侧折叠标题 + 右侧工具组) ──
+    const headerRow = document.createElement("div");
+    headerRow.className = "coll-header-row";
+
     const header = document.createElement("div");
     header.className = "coll-header";
     header.setAttribute("role", "button");
@@ -1196,92 +1294,187 @@ function appendSingleBlock(container, coll) {
 
     const nameSpan = document.createElement("span");
     nameSpan.className = "coll-name";
+    nameSpan.title = coll.name || "";
     nameSpan.textContent = coll.name;
 
     const subSpan = document.createElement("span");
     subSpan.className = "coll-sub";
-    subSpan.textContent = "共 " + coll.cards.length + " 个卡牌";
+    subSpan.textContent = "共 " + coll.cards.length + " 张卡牌";
 
     header.appendChild(toggle);
     header.appendChild(nameSpan);
     header.appendChild(subSpan);
 
+    // ── 右侧操作工具组 ──
+    const toolbar = document.createElement("div");
+    toolbar.className = "coll-toolbar";
+
     const favCollBtn = document.createElement("button");
     favCollBtn.type = "button";
-    favCollBtn.className = "fav-inline-btn" + (isCollectionFavorite(coll.actId) ? " active" : "");
+    favCollBtn.className = "coll-tool-btn" + (isCollectionFavorite(coll.actId) ? " active" : "");
+    favCollBtn.setAttribute("data-fav-coll", String(coll.actId || ""));
     favCollBtn.title = "收藏活动";
-    favCollBtn.textContent = "★";
+    favCollBtn.textContent = "★ 收藏";
     favCollBtn.onclick = function (e) {
         e.stopPropagation();
         toggleCollectionFavorite(coll);
-        favCollBtn.classList.toggle("active", isCollectionFavorite(coll.actId));
+        syncFavoriteButtonsOnPage();
     };
-    header.appendChild(favCollBtn);
+    toolbar.appendChild(favCollBtn);
 
-    // ── B站跳转链接 ──
-    var link = document.createElement("a");
-    link.className = "coll-link";
-    link.href = "https://www.bilibili.com/h5/mall/digital-card/home?act_id=" + coll.actId;
+    const dlCollBtn = document.createElement("button");
+    dlCollBtn.type = "button";
+    dlCollBtn.className = "coll-tool-btn";
+    dlCollBtn.title = "仅打包下载当前合集";
+    dlCollBtn.textContent = "⬇ 本合集";
+    dlCollBtn.onclick = function (e) {
+        e.stopPropagation();
+        downloadSingleCollection(coll);
+    };
+    toolbar.appendChild(dlCollBtn);
+
+    const link = document.createElement("a");
+    link.className = "coll-tool-btn";
+    link.href = "https://www.bilibili.com/h5/mall/digital-card/home?act_id=" + encodeURIComponent(coll.actId || "");
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     link.title = "在 B 站打开 " + coll.name;
-    link.textContent = "🔗";
-    block.appendChild(link);
+    link.textContent = "🔗 B站";
+    link.onclick = function (e) { e.stopPropagation(); };
+    toolbar.appendChild(link);
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "coll-tool-btn danger";
+    removeBtn.title = "从当前结果列表中移除本合集";
+    removeBtn.textContent = "✕";
+    removeBtn.onclick = function (e) {
+        e.stopPropagation();
+        removeCollectionBlock(coll, block);
+    };
+    toolbar.appendChild(removeBtn);
+
+    headerRow.appendChild(header);
+    headerRow.appendChild(toolbar);
 
     // ── Body ──
     const body = document.createElement("div");
     body.className = "coll-body";
 
+    const safeName = (s) => String(s || "").replace(/[<>:"/\\|?*\s]/g, "_");
+
+    var videoCardCount = 0;
+    var rewardCardCount = 0;
+    coll.cards.forEach(function (c) {
+        var hasVid = c.links && c.links.some(function (l) { return l.cls === "dl-a-vid" || l.cls === "dl-a-wm"; });
+        if (hasVid) videoCardCount++;
+        if ((c.card_name || "").indexOf("🎁") === 0) rewardCardCount++;
+    });
+
+    const cardDomEntries = [];
+
+    if (coll.cards.length >= 6) {
+        const filterBar = document.createElement("div");
+        filterBar.className = "coll-filter-bar";
+
+        const pillsWrap = document.createElement("div");
+        pillsWrap.className = "coll-filter-pills";
+
+        let activeFilter = "all";
+        let keywordFilter = "";
+
+        function applyCollectionFilter() {
+            cardDomEntries.forEach(function (entry) {
+                var matchCat =
+                    activeFilter === "all" ||
+                    (activeFilter === "vid" && entry.hasVideo) ||
+                    (activeFilter === "reward" && entry.isReward);
+                var matchKw = !keywordFilter || entry.nameLower.indexOf(keywordFilter) !== -1;
+                entry.el.classList.toggle("filtered-out", !(matchCat && matchKw));
+            });
+        }
+
+        const pillDefs = [{ key: "all", label: "全部 (" + coll.cards.length + ")" }];
+        if (videoCardCount > 0) pillDefs.push({ key: "vid", label: "🎬 含视频 (" + videoCardCount + ")" });
+        if (rewardCardCount > 0) pillDefs.push({ key: "reward", label: "🎁 奖励 (" + rewardCardCount + ")" });
+
+        pillDefs.forEach(function (def) {
+            var pBtn = document.createElement("button");
+            pBtn.type = "button";
+            pBtn.className = "filter-pill" + (def.key === "all" ? " active" : "");
+            pBtn.textContent = def.label;
+            pBtn.onclick = function () {
+                activeFilter = def.key;
+                Array.from(pillsWrap.children).forEach(function (c) {
+                    c.classList.toggle("active", c === pBtn);
+                });
+                applyCollectionFilter();
+            };
+            pillsWrap.appendChild(pBtn);
+        });
+
+        const searchInput = document.createElement("input");
+        searchInput.type = "search";
+        searchInput.className = "coll-filter-search";
+        searchInput.placeholder = "筛选卡名…";
+        searchInput.oninput = function () {
+            keywordFilter = searchInput.value.trim().toLowerCase();
+            applyCollectionFilter();
+        };
+
+        filterBar.appendChild(pillsWrap);
+        filterBar.appendChild(searchInput);
+        body.appendChild(filterBar);
+    }
+
     const list = document.createElement("div");
     list.className = "dl-list";
 
-    const safeName = (s) => s.replace(/[<>:"/\\|?*\s]/g, "_");
+    if (!coll.cards.length) {
+        const emptyTip = document.createElement("div");
+        emptyTip.className = "hist-empty";
+        emptyTip.style.gridColumn = "1 / -1";
+        emptyTip.textContent = "当前勾选的资源类型下没有匹配内容（可调整上方「包含资源」选项）";
+        list.appendChild(emptyTip);
+    }
+
+    const lightboxCards = [];
 
     for (const card of coll.cards) {
         var isEmojiCard = card.card_name.indexOf("表情包") !== -1 || card.card_name.indexOf("表情") !== -1;
 
         if (isEmojiCard) {
-            // ── 表情包卡片：使用自定义控件 ──
             var emojiWrap = document.createElement("div");
             emojiWrap.className = "emoji-card";
-            emojiWrap.style.display = "none"; // 默认隐藏，成功时保持隐藏，失败时显示
-            // 加载状态（不可见）
+            emojiWrap.style.display = "none";
             var emojiBody = document.createElement("div");
             emojiBody.className = "emoji-card-body";
             emojiBody.innerHTML = '<div class="emoji-loading">⏳ 解析表情包...</div>';
             emojiWrap.appendChild(emojiBody);
             list.appendChild(emojiWrap);
-
-            // 异步加载并解析，传入 block 引用用于追加表情徽标
             loadEmojiCard(card, emojiBody, coll, block, emojiWrap);
         } else {
-            // ── 普通卡片：标准样式 ──
+            const lbIdx = lightboxCards.length;
+            lightboxCards.push(card);
+
             const item = document.createElement("div");
             item.className = "dl-item";
 
             const top = document.createElement("div");
             top.className = "dl-item-top";
 
+            const headRow = document.createElement("div");
+            headRow.className = "dl-item-head";
+
             const nm = document.createElement("div");
             nm.className = "dl-item-name";
             nm.title = card.card_name;
             nm.textContent = card.card_name;
-            top.appendChild(nm);
+            headRow.appendChild(nm);
 
-            const favCardBtn = document.createElement("button");
-            favCardBtn.type = "button";
-            favCardBtn.className = "fav-card-btn" + (isCardFavorite(coll.actId, card.card_name) ? " active" : "");
-            favCardBtn.title = "收藏卡片";
-            favCardBtn.textContent = "★";
-            favCardBtn.onclick = function (e) {
-                e.stopPropagation();
-                toggleCardFavorite(coll, card);
-                favCardBtn.classList.toggle("active", isCardFavorite(coll.actId, card.card_name));
-            };
-            top.appendChild(favCardBtn);
+            const cardActions = document.createElement("div");
+            cardActions.className = "dl-card-actions";
 
-            const tabs = document.createElement("div");
-            tabs.className = "dl-tabs";
             const types = [];
             for (const dl of card.links) {
                 if (dl.cls === "dl-a-img" && !types.includes("img")) types.push("img");
@@ -1290,6 +1483,37 @@ function appendSingleBlock(container, coll) {
             }
             const tabNames = { img: "🖼️", vid: "🎬", wm: "💧" };
             let activeType = types[0] || "img";
+
+            const dlOneBtn = document.createElement("button");
+            dlOneBtn.type = "button";
+            dlOneBtn.className = "dl-single-btn";
+            dlOneBtn.title = "直接下载当前预览资源";
+            dlOneBtn.textContent = "⬇";
+            dlOneBtn.onclick = function (e) {
+                e.stopPropagation();
+                downloadSingleResource(card, activeType, coll);
+            };
+            cardActions.appendChild(dlOneBtn);
+
+            const favCardBtn = document.createElement("button");
+            favCardBtn.type = "button";
+            favCardBtn.className = "fav-card-btn" + (isCardFavorite(coll.actId, card.card_name) ? " active" : "");
+            favCardBtn.setAttribute("data-fav-act", String(coll.actId || ""));
+            favCardBtn.setAttribute("data-fav-card", card.card_name || "");
+            favCardBtn.title = "收藏卡片";
+            favCardBtn.textContent = "★";
+            favCardBtn.onclick = function (e) {
+                e.stopPropagation();
+                toggleCardFavorite(coll, card);
+                syncFavoriteButtonsOnPage();
+            };
+            cardActions.appendChild(favCardBtn);
+
+            headRow.appendChild(cardActions);
+            top.appendChild(headRow);
+
+            const tabs = document.createElement("div");
+            tabs.className = "dl-tabs";
             types.forEach((type) => {
                 const tab = document.createElement("div");
                 tab.className = "dl-tab" + (type === activeType ? " active" : "");
@@ -1312,6 +1536,7 @@ function appendSingleBlock(container, coll) {
 
             function renderPreview() {
                 preview.innerHTML = "";
+                preview.classList.remove("is-loading");
                 let hasContent = false;
                 const seen = new Set();
                 for (const dl of card.links) {
@@ -1319,11 +1544,24 @@ function appendSingleBlock(container, coll) {
                     if (seen.has(key)) continue;
                     seen.add(key);
                     if (activeType === "img" && dl.cls === "dl-a-img") {
+                        preview.classList.add("is-loading");
                         const img = document.createElement("img");
                         img.src = `${API_BASE}/api/proxy_img?url=${encodeURIComponent(dl.url)}`;
-                        img.alt = "图片预览";
+                        img.alt = card.card_name || "图片预览";
+                        img.title = "点击查看大图";
                         img.loading = "lazy";
                         img.referrerPolicy = "no-referrer";
+                        img.onload = function () {
+                            img.classList.add("loaded");
+                            preview.classList.remove("is-loading");
+                        };
+                        img.onerror = function () {
+                            img.classList.add("loaded");
+                            preview.classList.remove("is-loading");
+                        };
+                        img.onclick = function () {
+                            openLightbox(coll, lightboxCards, lbIdx, activeType);
+                        };
                         preview.appendChild(img);
                         hasContent = true;
                     } else if (activeType === "vid" && dl.cls === "dl-a-vid") {
@@ -1343,7 +1581,7 @@ function appendSingleBlock(container, coll) {
                     }
                 }
                 if (!hasContent) {
-                    preview.innerHTML = '<span style="color:#bbb;font-size:13px;">无可用预览</span>';
+                    preview.innerHTML = '<span style="color:var(--sub);font-size:12px;">无可用预览</span>';
                 }
             }
             renderPreview();
@@ -1363,6 +1601,13 @@ function appendSingleBlock(container, coll) {
                 });
             }
             list.appendChild(item);
+
+            cardDomEntries.push({
+                el: item,
+                nameLower: (card.card_name || "").toLowerCase(),
+                hasVideo: types.includes("vid") || types.includes("wm"),
+                isReward: (card.card_name || "").indexOf("🎁") === 0,
+            });
         }
     }
 
@@ -1370,10 +1615,10 @@ function appendSingleBlock(container, coll) {
 
     var collapseBtn = document.createElement("div");
     collapseBtn.className = "coll-bottom-btn";
-    collapseBtn.textContent = "▲ 收起";
+    collapseBtn.textContent = "▲ 收起本合集";
     body.appendChild(collapseBtn);
 
-    block.appendChild(header);
+    block.appendChild(headerRow);
     block.appendChild(body);
 
     var collapseTimer = null;
@@ -1384,9 +1629,8 @@ function appendSingleBlock(container, coll) {
             body.style.maxHeight = body.scrollHeight + "px";
             body.classList.remove("closed");
             toggle.classList.remove("collapsed");
-            header.classList.remove("collapsed");
+            headerRow.classList.remove("collapsed");
             header.setAttribute("aria-expanded", "true");
-            // 过渡结束后移除固定 max-height，内容变化时不会被裁剪
             collapseTimer = setTimeout(function () {
                 body.style.maxHeight = "";
                 collapseTimer = null;
@@ -1397,39 +1641,94 @@ function appendSingleBlock(container, coll) {
             body.classList.add("closed");
             body.style.maxHeight = "0";
             toggle.classList.add("collapsed");
-            header.classList.add("collapsed");
+            headerRow.classList.add("collapsed");
             header.setAttribute("aria-expanded", "false");
         }
     };
     header.addEventListener("click", toggleCollapse);
+    header.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            toggleCollapse();
+        }
+    });
     collapseBtn.addEventListener("click", function (e) { e.stopPropagation(); toggleCollapse(); });
 
     container.appendChild(block);
 }
 
 /* ============================================================
-   Main: start fetch (incremental loading with pagination)
+   切换上方资源复选框时，直接基于内存缓存无感重绘（免重调 B 站 API）
+   ============================================================ */
+function getActiveMediaOpts() {
+    return {
+        img: document.getElementById("opt-img").checked,
+        vid: document.getElementById("opt-vid").checked,
+        wm: document.getElementById("opt-wm").checked,
+    };
+}
+
+function onMediaOptionChange() {
+    var opts = getActiveMediaOpts();
+    document.getElementById("dl-chk-img").checked = opts.img;
+    document.getElementById("dl-chk-vid").checked = opts.vid;
+    document.getElementById("dl-chk-wm").checked = opts.wm;
+
+    if (!window._allCollections || !window._allCollections.length) return;
+
+    window._pendingOpts = opts;
+    for (var pi = 0; pi < window._pages.length; pi++) {
+        var pg = window._pages[pi];
+        var count = 0;
+        for (var ci = 0; ci < pg.collections.length; ci++) {
+            var oldColl = pg.collections[ci];
+            if (oldColl && oldColl._rawData) {
+                var reparsed = parseData(oldColl._rawData, opts);
+                oldColl.cards = reparsed.cards;
+            }
+            count += (oldColl && oldColl.cards) ? oldColl.cards.length : 0;
+        }
+        pg.cardCount = count;
+    }
+    renderCurrentPage();
+    updateLoadProgress();
+    document.getElementById("btn-dl-all").style.display = state.allLinks.length > 0 ? "inline-flex" : "none";
+}
+
+/* ============================================================
+   Main: start fetch (支持智能输入：数字/链接直接查，关键词自动转搜索)
    ============================================================ */
 async function startFetch() {
     var raw = document.getElementById("act-id-input").value.trim();
     if (!raw) {
         clearAlerts();
-        document.getElementById("results-wrap").classList.add("on");
-        addAlert("alert-warn", "⚠️ 请输入至少一个 act_id（纯数字），多个用英文逗号分隔。");
+        addAlert("alert-warn", "⚠️ 请输入 act_id、分享链接，或直接输入活动名称搜索。");
         return;
     }
 
     // Try direct parsing first
     var actIds = parseActIds(raw);
     if (!actIds.length) {
-        var single = await extractActId(raw);
-        if (single) actIds = parseActIds(single);
+        var looksLikeUrl = /^https?:\/\//i.test(raw) || /bilibili\.com|b23\.tv|bili2233\.cn/i.test(raw);
+        if (looksLikeUrl) {
+            var normalizedUrl = /^https?:\/\//i.test(raw) ? raw : ("https://" + raw);
+            var single = await extractActId(normalizedUrl);
+            if (single) actIds = parseActIds(single);
+        } else {
+            // 智能分流：非数字且非链接，自动切换到收藏集名称搜索
+            switchInputTab("search");
+            var searchInput = document.getElementById("search-keyword");
+            if (searchInput) {
+                searchInput.value = raw;
+                searchCollections(true);
+            }
+            return;
+        }
     }
 
     if (!actIds.length) {
         clearAlerts();
-        document.getElementById("results-wrap").classList.add("on");
-        addAlert("alert-warn", "⚠️ 请输入有效的 <code>act_id</code>（纯数字）、含 <code>act_id</code> 参数的完整链接，或 b23.tv 短链接。支持多个用英文逗号分隔。");
+        addAlert("alert-warn", "⚠️ 未能从链接中识别出有效的 act_id，请检查链接或改用活动名称搜索。");
         return;
     }
 
@@ -1442,9 +1741,8 @@ async function startFetch() {
     });
 
     if (!newActIds.length) {
-        clearAlerts();
-        document.getElementById("results-wrap").classList.add("on");
-        addAlert("alert-warn", "⚠️ 这些 act_id 都已经查询过了。");
+        onMediaOptionChange();
+        addAlert("alert-warn", "ℹ️ 这些 act_id 已在下方结果列表中（已按最新勾选同步）。");
         return;
     }
 
@@ -1560,8 +1858,11 @@ async function continueFetch() {
                 if (fetchJson.code !== 0) {
                     addAlert("alert-err", "❌ 收藏集获取失败 (act_id=" + escHtml(p.act_id) + "): " + escHtml(String(fetchJson.message || fetchJson.code)));
                 } else {
-                    var result = parseData(fetchJson.data || {}, opts);
+                    var rawPayload = fetchJson.data || {};
+                    var result = parseData(rawPayload, opts);
                     result.actId = p.act_id;
+                    result.lotteryId = p.lottery_id;
+                    result._rawData = rawPayload;
                     window._allCollections.push(result);
                     newCollectionsForAct.push(result);
                     actSuccess++;
@@ -1666,74 +1967,164 @@ async function continueFetch() {
 }
 
 /* ============================================================
-   Download all (open links sequentially)
+   单卡下载 / 单合集独立打包 / 全合集打包（视频一律浏览器直连 B 站 CDN）
    ============================================================ */
-// 批量下载所有资源（图片/视频）
+function removeCollectionBlock(coll, blockEl) {
+    if (!coll) return;
+    if (window._allCollections) {
+        window._allCollections = window._allCollections.filter(function (c) { return c !== coll; });
+    }
+    for (var pi = 0; pi < window._pages.length; pi++) {
+        var pg = window._pages[pi];
+        var idx = pg.collections.indexOf(coll);
+        if (idx !== -1) {
+            pg.collections.splice(idx, 1);
+            pg.cardCount = Math.max(0, pg.cardCount - (coll.cards ? coll.cards.length : 0));
+        }
+    }
+    var stillHasAct = window._allCollections && window._allCollections.some(function (c) {
+        return String(c.actId) === String(coll.actId);
+    });
+    if (!stillHasAct && window._queriedActIds) {
+        window._queriedActIds.delete(String(coll.actId));
+        if (window._succeededActIds) window._succeededActIds.delete(String(coll.actId));
+    }
+    if (blockEl && blockEl.parentNode) {
+        blockEl.parentNode.removeChild(blockEl);
+    }
+    var pageData = getCurrentPageData();
+    var safeName = function (s) { return String(s || "").replace(/[<>:"/\\|?*\s]/g, "_"); };
+    state.allLinks = [];
+    pageData.collections.forEach(function (c) {
+        (c.cards || []).forEach(function (card) {
+            var isEmoji = card.card_name.indexOf("表情包") !== -1 || card.card_name.indexOf("表情") !== -1;
+            if (isEmoji) return;
+            (card.links || []).forEach(function (dl) {
+                var fn = safeName(card.card_name) + (dl.cls === "dl-a-wm" ? "-水印" : "") + "." + dl.ext;
+                state.allLinks.push({
+                    url: dl.url,
+                    filename: fn,
+                    type: dl.cls,
+                    collectionFolder: safeName(c.name || "未知合集"),
+                });
+            });
+        });
+    });
+    updateLoadProgress();
+    updateActionButtons();
+    document.getElementById("btn-dl-all").style.display = state.allLinks.length > 0 ? "inline-flex" : "none";
+    showNotice("已移除合集：" + escHtml(coll.name || String(coll.actId)), "ok");
+}
+
+async function downloadSingleResource(card, activeType, coll) {
+    if (!card || !card.links || !card.links.length) return;
+    var clsMap = { img: "dl-a-img", vid: "dl-a-vid", wm: "dl-a-wm" };
+    var targetCls = clsMap[activeType] || "dl-a-img";
+    var dl = card.links.find(function (l) { return l.cls === targetCls; }) || card.links[0];
+    if (!dl || !dl.url) return;
+
+    var safeName = function (s) { return String(s || "").replace(/[<>:"/\\|?*\s]/g, "_"); };
+    var filename = safeName(card.card_name || "resource") + (dl.cls === "dl-a-wm" ? "-水印" : "") + "." + (dl.ext || "bin");
+
+    if (dl.cls === "dl-a-img") {
+        try {
+            setZipProgress("正在下载图片：" + filename, false, 45);
+            var proxyUrl = API_BASE + "/api/proxy_img?url=" + encodeURIComponent(dl.url);
+            var resp = await fetch(proxyUrl);
+            if (!resp.ok) throw new Error("HTTP " + resp.status);
+            var blob = await resp.blob();
+            saveAs(blob, filename);
+            setZipProgress("✅ 已保存：" + filename, false, 100);
+        } catch (err) {
+            setZipProgress("下载失败：" + (err.message || err), true);
+        }
+    } else {
+        // 视频绝不走服务器，纯浏览器直连 B 站 CDN
+        try {
+            setZipProgress("正在从 B 站直连下载视频：" + filename, false, 35);
+            var vResp = await fetch(dl.url);
+            if (!vResp.ok) throw new Error("HTTP " + vResp.status);
+            var vBlob = await vResp.blob();
+            saveAs(vBlob, filename);
+            setZipProgress("✅ 视频已保存：" + filename, false, 100);
+        } catch (_) {
+            window.open(dl.url, "_blank", "noopener,noreferrer");
+            setZipProgress("已在新标签打开视频直链", false, 100);
+        }
+    }
+}
+
+async function downloadSingleCollection(coll) {
+    if (!coll || !coll.cards || !coll.cards.length) {
+        showNotice("当前合集没有可下载的资源", "warn");
+        return;
+    }
+    var safeName = function (s) { return String(s || "").replace(/[<>:"/\\|?*\s]/g, "_"); };
+    var collLinks = [];
+    coll.cards.forEach(function (card) {
+        (card.links || []).forEach(function (dl) {
+            var fn = safeName(card.card_name) + (dl.cls === "dl-a-wm" ? "-水印" : "") + "." + dl.ext;
+            collLinks.push({
+                url: dl.url,
+                filename: fn,
+                type: dl.cls,
+                collectionFolder: safeName(coll.name || "未知合集"),
+            });
+        });
+    });
+    var opts = getActiveMediaOpts();
+    await downloadLinksAsZip(collLinks, opts, coll.name || "B站收藏集", false);
+}
+
 async function downloadAll() {
-    // 关闭下载浮窗
     document.getElementById("dl-panel").classList.remove("show");
     document.getElementById("dl-overlay").classList.remove("show");
 
-    setZipProgress("准备下载...");
-    if (!state.allLinks.length) {
-        return;
+    if (!state.allLinks.length) return;
+
+    const opts = {
+        img: document.getElementById("dl-chk-img").checked,
+        vid: document.getElementById("dl-chk-vid").checked,
+        wm: document.getElementById("dl-chk-wm").checked,
+    };
+    const multiColl = Array.isArray(window._allCollections) && window._allCollections.length > 1;
+    let baseName = "B站收藏集";
+    if (window._allCollections && window._allCollections.length === 1) {
+        baseName = window._allCollections[0].name || baseName;
+    } else if (multiColl) {
+        baseName = `B站收藏集_${window._allCollections.length}个合集`;
     }
+    await downloadLinksAsZip(state.allLinks, opts, baseName, multiColl);
+}
+
+async function downloadLinksAsZip(sourceLinks, opts, baseZipName, hasMultipleCollections) {
+    setZipProgress("准备下载...", false, 2);
 
     try {
-        const chkImg = document.getElementById("dl-chk-img").checked;
-        const chkVid = document.getElementById("dl-chk-vid").checked;
-        const chkWm = document.getElementById("dl-chk-wm").checked;
-
         const typeMap = {
-            "dl-a-img": chkImg,
-            "dl-a-vid": chkVid,
-            "dl-a-wm": chkWm,
+            "dl-a-img": !!opts.img,
+            "dl-a-vid": !!opts.vid,
+            "dl-a-wm": !!opts.wm,
         };
 
-        // =========================
-        // URL 去重
-        // =========================
-
         const seen = new Set();
-
-        const links = state.allLinks.filter((link) => {
-            if (!typeMap[link.type]) {
-                return false;
-            }
-
+        const links = sourceLinks.filter((link) => {
+            if (!typeMap[link.type]) return false;
             let normalizedUrl = link.url;
-
-            if (
-                link.type === 'dl-a-vid' ||
-                link.type === 'dl-a-wm'
-            ) {
-                normalizedUrl = link.url.split('?')[0];
+            if (link.type === "dl-a-vid" || link.type === "dl-a-wm") {
+                normalizedUrl = link.url.split("?")[0];
             }
-
-            const key =
-                (link.collectionFolder || "未知合集") +
-                "|" +
-                link.type +
-                "|" +
-                normalizedUrl;
-
-            if (seen.has(key)) {
-                return false;
-            }
-
+            const key = (link.collectionFolder || "未知合集") + "|" + link.type + "|" + normalizedUrl;
+            if (seen.has(key)) return false;
             seen.add(key);
-
             return true;
         });
 
         if (!links.length) {
-            alert("请至少选择一种资源类型");
+            setZipProgress("请至少选择一种包含资源的下载类型", true);
             return;
         }
 
-        // =========================
-        // ZIP 路径（多合集分大文件夹，内部按类型分类）
-        // =========================
         const typeFolderMap = {
             "dl-a-img": "img",
             "dl-a-vid": "video",
@@ -1743,16 +2134,10 @@ async function downloadAll() {
         function withSuffix(filename, index) {
             const dotIndex = filename.lastIndexOf(".");
             if (dotIndex > 0) {
-                const name = filename.slice(0, dotIndex);
-                const ext = filename.slice(dotIndex);
-                return `${name}(${index})${ext}`;
+                return `${filename.slice(0, dotIndex)}(${index})${filename.slice(dotIndex)}`;
             }
             return `${filename}(${index})`;
         }
-
-        const hasMultipleCollections =
-            Array.isArray(window._allCollections) &&
-            window._allCollections.length > 1;
 
         const usedZipPaths = new Set();
         for (const link of links) {
@@ -1762,19 +2147,18 @@ async function downloadAll() {
             }
             baseParts.push(typeFolderMap[link.type] || "other");
 
-            let index = 0;
+            let suffixIdx = 0;
             let fileName = link.filename;
             let zipPath = `${baseParts.join("/")}/${fileName}`;
             while (usedZipPaths.has(zipPath)) {
-                index += 1;
-                fileName = withSuffix(link.filename, index);
+                suffixIdx += 1;
+                fileName = withSuffix(link.filename, suffixIdx);
                 zipPath = `${baseParts.join("/")}/${fileName}`;
             }
             usedZipPaths.add(zipPath);
             link.zipPath = zipPath;
         }
 
-        // 应用模式下优先走后端按目录落盘
         if (isAppMode()) {
             try {
                 let savedCount = 0;
@@ -1784,7 +2168,8 @@ async function downloadAll() {
 
                 for (let i = 0; i < links.length; i++) {
                     const link = links[i];
-                    setZipProgress(`正在保存 ${i + 1}/${links.length}：${link.filename}`);
+                    const pct = Math.round(((i + 1) / links.length) * 95);
+                    setZipProgress(`正在保存 ${i + 1}/${links.length}：${link.filename}`, false, pct);
 
                     try {
                         const resp = await fetch(`${API_BASE}/api/save_file`, {
@@ -1796,150 +2181,103 @@ async function downloadAll() {
 
                         if (j && j.code === 0) {
                             savedCount += 1;
-                            if (j.duplicate) {
-                                duplicateCount += 1;
-                            }
-                            if (j.root_dir) {
-                                rootDir = j.root_dir;
-                            }
+                            if (j.duplicate) duplicateCount += 1;
+                            if (j.root_dir) rootDir = j.root_dir;
                         } else {
                             failedCount += 1;
-                            console.error("保存单文件失败:", j, link);
                         }
-                    } catch (err) {
+                    } catch (_) {
                         failedCount += 1;
-                        console.error("保存单文件异常:", err, link);
                     }
                 }
 
                 if (savedCount > 0) {
-                    if (failedCount > 0) {
-                        setZipProgress(
-                            `已保存 ${savedCount}/${links.length}，去重 ${duplicateCount}，失败 ${failedCount}，目录：${rootDir || "downloads"}`,
-                        );
-                    } else {
-                        setZipProgress(`已保存 ${savedCount}/${links.length}，去重 ${duplicateCount}，目录：${rootDir || "downloads"}`);
-                    }
+                    const summary = failedCount > 0
+                        ? `已保存 ${savedCount}/${links.length}（去重 ${duplicateCount}，失败 ${failedCount}），目录：${rootDir || "downloads"}`
+                        : `✅ 已保存 ${savedCount}/${links.length}（去重 ${duplicateCount}），目录：${rootDir || "downloads"}`;
+                    setZipProgress(summary, failedCount > 0, 100);
                     return;
                 }
-
-                console.error("应用模式保存失败: 无文件保存成功");
-                setZipProgress("应用目录保存失败，改为打包 ZIP...");
-            } catch (err) {
-                console.error("应用模式保存异常:", err);
-                setZipProgress("应用目录保存失败，改为打包 ZIP...");
+                setZipProgress("应用目录保存不可用，改为浏览器打包 ZIP...", false, 5);
+            } catch (_) {
+                setZipProgress("应用目录保存不可用，改为浏览器打包 ZIP...", false, 5);
             }
         }
 
-        // =========================
-        // 创建 ZIP
-        // =========================
-
         const zip = new JSZip();
-
         let done = 0;
-
+        let failed = 0;
         const CONCURRENT = 5;
-
-        let index = 0;
+        let nextIndex = 0;
 
         async function worker() {
             while (true) {
-                const current = index++;
-
-                if (current >= links.length) {
-                    return;
-                }
-
+                const current = nextIndex++;
+                if (current >= links.length) return;
                 const link = links[current];
 
                 try {
-                    setZipProgress(
-                        `正在下载 ${done}/${links.length}：${link.filename}`,
-                    );
+                    // 仅图片走服务器代理防盗链；视频由客户端浏览器直连 B 站 CDN
                     let fetchUrl = link.url;
-
-                    // 图片走代理
                     if (link.type === "dl-a-img") {
                         fetchUrl = `${API_BASE}/api/proxy_img?url=${encodeURIComponent(link.url)}`;
                     }
 
                     const resp = await fetch(fetchUrl);
-
-                    if (!resp.ok) {
-                        throw new Error(`HTTP ${resp.status}`);
-                    }
-
+                    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
                     const blob = await resp.blob();
-
                     zip.file(link.zipPath || link.filename, blob);
-
                     done++;
-
-                    console.log(`已添加 ${done}/${links.length}: ${link.filename}`);
                 } catch (err) {
+                    failed++;
                     console.error("下载失败:", link.filename, err);
                 }
+
+                const finished = done + failed;
+                const dlPct = Math.round((finished / links.length) * 82);
+                setZipProgress(
+                    `正在拉取 ${finished}/${links.length}：${link.filename}` + (failed ? `（失败 ${failed}）` : ""),
+                    false,
+                    dlPct,
+                );
             }
         }
 
-        // 并发下载
         await Promise.all(Array.from({ length: CONCURRENT }, () => worker()));
 
-        // =========================
-        // 生成 ZIP
-        // =========================
+        if (done === 0) {
+            setZipProgress(`❌ 下载失败：全部 ${failed} 个资源均未拉取成功`, true);
+            return;
+        }
 
-        setZipProgress("正在生成压缩包...");
+        setZipProgress("正在打包 ZIP...", false, 86);
 
         const zipBlob = await zip.generateAsync(
             {
                 type: "blob",
-                compression: 'STORE', // 不压缩，直接打包，提升生成速度
+                compression: "STORE",
             },
             (metadata) => {
-                setZipProgress(`正在生成压缩包：${metadata.percent.toFixed(1)}%`);
+                const packPct = 85 + Math.round(metadata.percent * 0.15);
+                setZipProgress(`正在生成压缩包：${metadata.percent.toFixed(0)}%`, false, packPct);
             },
         );
 
-        // =========================
-        // ZIP 名字
-        // =========================
-
         const typeNames = [];
+        if (opts.img) typeNames.push("图片");
+        if (opts.vid) typeNames.push("视频");
+        if (opts.wm) typeNames.push("水印视频");
+        const typeSuffix = typeNames.length === 3 ? "全部" : typeNames.join("+");
 
-        if (chkImg) {
-            typeNames.push("图片");
-        }
-
-        if (chkVid) {
-            typeNames.push("视频");
-        }
-
-        if (chkWm) {
-            typeNames.push("水印视频");
-        }
-
-        const typeSuffix =
-            typeNames.length === 3 ? "全部" : typeNames.join("+");
-
-        let zipName = "B站收藏集";
-
-        if (window._allCollections && window._allCollections.length === 1) {
-            zipName = window._allCollections[0].name || zipName;
-        } else if (
-            window._allCollections &&
-            window._allCollections.length > 1
-        ) {
-            zipName = `B站收藏集_${window._allCollections.length}个合集`;
-        }
-
-        const safeZipName = zipName.replace(/[<>:"/\\|?*]/g, "_").trim();
-
+        const safeZipName = String(baseZipName || "B站收藏集").replace(/[<>:"/\\|?*]/g, "_").trim();
         const finalZipName = `${safeZipName}_${typeSuffix}.zip`;
         saveAs(zipBlob, finalZipName);
 
-        setZipProgress("下载完成（ZIP）");
+        if (failed > 0) {
+            setZipProgress(`⚠️ ZIP 已导出（成功 ${done}，失败 ${failed}）`, true, 100);
+        } else {
+            setZipProgress(`✅ 下载完成：${finalZipName}（共 ${done} 个）`, false, 100);
+        }
     } catch (e) {
         console.error("下载出错", e);
         setZipProgress("下载出错: " + (e.message || e), true);
@@ -2339,26 +2677,37 @@ function switchInputTab(tab) {
 
 var _zipProgressTimer = null;
 
-function setZipProgress(text, isError) {
-    // 下载浮窗内状态
+function setZipProgress(text, isError, percent) {
     var statusEl = document.getElementById("dl-panel-status");
     if (statusEl) {
         statusEl.textContent = text || "";
         statusEl.style.color = isError ? "#ff4d4f" : "var(--sub)";
     }
-    // 顶部浮窗通知
     var notice = document.getElementById("top-notice");
     var noticeText = document.getElementById("top-notice-text");
+    var barWrap = document.getElementById("top-notice-bar-wrap");
+    var bar = document.getElementById("top-notice-bar");
+
     if (_zipProgressTimer) { clearTimeout(_zipProgressTimer); _zipProgressTimer = null; }
     if (text) {
         noticeText.textContent = text;
         notice.classList.toggle("err", !!isError);
+        if (barWrap && bar) {
+            if (typeof percent === "number" && !isError && percent < 100) {
+                barWrap.style.display = "block";
+                bar.style.width = Math.max(2, Math.min(100, percent)) + "%";
+            } else {
+                barWrap.style.display = "none";
+                bar.style.width = "0%";
+            }
+        }
         notice.classList.add("show");
-        // 2.5 秒后自动消失
-        _zipProgressTimer = setTimeout(function () {
-            notice.classList.remove("show");
-            _zipProgressTimer = null;
-        }, 2500);
+        if (isError || typeof percent !== "number" || percent >= 100) {
+            _zipProgressTimer = setTimeout(function () {
+                notice.classList.remove("show");
+                _zipProgressTimer = null;
+            }, isError ? 4200 : 3000);
+        }
     } else {
         notice.classList.remove("show");
     }
@@ -2432,9 +2781,279 @@ function onReady(fn) {
         fn();
     }
 }
+/* ============================================================
+   深色主题切换、长按防误触清空、高清灯箱、快捷键与剪贴板贴码
+   ============================================================ */
+function updateThemeButtonIcon() {
+    var btn = document.getElementById("theme-toggle");
+    if (!btn) return;
+    var cur = document.documentElement.getAttribute("data-theme") || "light";
+    btn.textContent = cur === "dark" ? "☀️" : "🌙";
+    btn.title = cur === "dark" ? "切换为浅色主题" : "切换为深色主题";
+}
+
+function toggleTheme() {
+    var cur = document.documentElement.getAttribute("data-theme") || "light";
+    var next = cur === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem("bili_theme", next); } catch (_) { }
+    updateThemeButtonIcon();
+}
+
+function bindPressAndHoldClear(btnId, onConfirm, emptyCheckFn) {
+    var btn = document.getElementById(btnId);
+    if (!btn) return;
+    var rafId = null;
+    var startTs = 0;
+    var HOLD_MS = 750;
+    var triggered = false;
+
+    function resetHold(wasShortTap) {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+        btn.style.setProperty("--hold-pct", "0%");
+        if (wasShortTap && !triggered && startTs > 0) {
+            if (emptyCheckFn && emptyCheckFn()) {
+                showNotice("当前列表已经是空的", "warn");
+            } else {
+                showNotice("请长按 0.8 秒确认清空（防止误触）", "warn");
+            }
+        }
+        startTs = 0;
+        triggered = false;
+    }
+
+    function step(now) {
+        var elapsed = now - startTs;
+        var pct = Math.min(100, (elapsed / HOLD_MS) * 100);
+        btn.style.setProperty("--hold-pct", pct.toFixed(1) + "%");
+        if (pct >= 100) {
+            triggered = true;
+            btn.style.setProperty("--hold-pct", "0%");
+            startTs = 0;
+            rafId = null;
+            onConfirm();
+            return;
+        }
+        rafId = requestAnimationFrame(step);
+    }
+
+    function startHold(e) {
+        if (e.type === "mousedown" && e.button !== 0) return;
+        if (emptyCheckFn && emptyCheckFn()) {
+            showNotice("当前列表已经是空的", "warn");
+            return;
+        }
+        triggered = false;
+        startTs = performance.now();
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(step);
+    }
+
+    btn.addEventListener("mousedown", startHold);
+    btn.addEventListener("touchstart", startHold, { passive: true });
+    btn.addEventListener("mouseup", function () { resetHold(true); });
+    btn.addEventListener("mouseleave", function () { resetHold(false); });
+    btn.addEventListener("touchend", function () { resetHold(true); });
+    btn.addEventListener("touchcancel", function () { resetHold(false); });
+}
+
+var _lbState = {
+    open: false,
+    coll: null,
+    cards: [],
+    index: 0,
+    preferredType: "img",
+};
+
+function openLightbox(coll, cards, index, preferredType) {
+    if (!cards || !cards.length) return;
+    _lbState.open = true;
+    _lbState.coll = coll;
+    _lbState.cards = cards;
+    _lbState.index = Math.max(0, Math.min(cards.length - 1, index || 0));
+    _lbState.preferredType = preferredType || "img";
+
+    var overlay = document.getElementById("lightbox-overlay");
+    if (overlay) {
+        overlay.classList.add("show");
+        overlay.setAttribute("aria-hidden", "false");
+    }
+    renderLightboxFrame();
+}
+
+function closeLightbox() {
+    _lbState.open = false;
+    var overlay = document.getElementById("lightbox-overlay");
+    var stage = document.getElementById("lightbox-stage");
+    if (overlay) {
+        overlay.classList.remove("show");
+        overlay.setAttribute("aria-hidden", "true");
+    }
+    if (stage) stage.innerHTML = "";
+}
+
+function stepLightbox(delta) {
+    if (!_lbState.open || !_lbState.cards.length) return;
+    var total = _lbState.cards.length;
+    _lbState.index = (_lbState.index + delta + total) % total;
+    renderLightboxFrame();
+}
+
+function renderLightboxFrame() {
+    var card = _lbState.cards[_lbState.index];
+    var coll = _lbState.coll;
+    if (!card) return;
+
+    var titleEl = document.getElementById("lightbox-title");
+    var subEl = document.getElementById("lightbox-sub");
+    var stage = document.getElementById("lightbox-stage");
+    var favBtn = document.getElementById("lightbox-fav");
+    var dlBtn = document.getElementById("lightbox-dl");
+    var prevBtn = document.getElementById("lightbox-prev");
+    var nextBtn = document.getElementById("lightbox-next");
+
+    if (titleEl) titleEl.textContent = card.card_name || "";
+    if (subEl) {
+        subEl.textContent = (coll && coll.name ? coll.name + " · " : "") +
+            (_lbState.index + 1) + " / " + _lbState.cards.length;
+    }
+    if (prevBtn) prevBtn.style.display = _lbState.cards.length > 1 ? "flex" : "none";
+    if (nextBtn) nextBtn.style.display = _lbState.cards.length > 1 ? "flex" : "none";
+
+    var imgLink = card.links.find(function (l) { return l.cls === "dl-a-img"; });
+    var chosen = imgLink || card.links[0];
+    var chosenType = chosen && chosen.cls === "dl-a-vid" ? "vid" : (chosen && chosen.cls === "dl-a-wm" ? "wm" : "img");
+
+    if (stage) {
+        stage.innerHTML = "";
+        if (chosen && chosen.cls === "dl-a-img") {
+            var img = document.createElement("img");
+            img.src = API_BASE + "/api/proxy_img?url=" + encodeURIComponent(chosen.url);
+            img.alt = card.card_name || "";
+            stage.appendChild(img);
+        } else if (chosen) {
+            var vid = document.createElement("video");
+            vid.src = chosen.url;
+            vid.controls = true;
+            vid.autoplay = true;
+            stage.appendChild(vid);
+        }
+    }
+
+    if (favBtn && coll) {
+        var active = isCardFavorite(coll.actId, card.card_name);
+        favBtn.classList.toggle("active", active);
+        favBtn.textContent = active ? "★ 已收藏" : "★ 收藏";
+        favBtn.onclick = function () {
+            toggleCardFavorite(coll, card);
+            syncFavoriteButtonsOnPage();
+            renderLightboxFrame();
+        };
+    }
+
+    if (dlBtn && coll) {
+        dlBtn.onclick = function () {
+            downloadSingleResource(card, chosenType, coll);
+        };
+    }
+}
+
+async function detectScanAvailability() {
+    var scanFab = document.getElementById("scan-fab");
+    if (!scanFab || isAppMode()) return;
+    try {
+        var res = await fetch(API_BASE + "/api/check_login");
+        var j = await res.json();
+        if (j && j.code === 0 && j.data && !j.data.logged_in) {
+            scanFab.style.display = "none";
+        }
+    } catch (_) { }
+}
+
 onReady(function () {
+    updateThemeButtonIcon();
     autoStartFromUrl();
     renderHistory();
+    detectScanAvailability();
+
+    var actInput = document.getElementById("act-id-input");
+    if (actInput) {
+        actInput.addEventListener("keydown", function (e) {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                startFetch();
+            }
+        });
+    }
+
+    bindPressAndHoldClear(
+        "btn-clear-fav",
+        function () { clearFavorites(); },
+        function () {
+            var d = getFavorites();
+            return !d.collections.length && !d.cards.length;
+        },
+    );
+    bindPressAndHoldClear(
+        "btn-clear-hist",
+        function () {
+            clearHistory();
+            showNotice("已清空全部查询历史", "ok");
+        },
+        function () { return !getHistory().length; },
+    );
+
+    var lbOverlay = document.getElementById("lightbox-overlay");
+    var lbStage = document.getElementById("lightbox-stage");
+    var lbClose = document.getElementById("lightbox-close");
+    var lbPrev = document.getElementById("lightbox-prev");
+    var lbNext = document.getElementById("lightbox-next");
+    if (lbClose) lbClose.onclick = closeLightbox;
+    if (lbPrev) lbPrev.onclick = function (e) { e.stopPropagation(); stepLightbox(-1); };
+    if (lbNext) lbNext.onclick = function (e) { e.stopPropagation(); stepLightbox(1); };
+    if (lbStage) {
+        lbStage.onclick = function (e) {
+            if (e.target === lbStage) closeLightbox();
+        };
+    }
+    if (lbOverlay) {
+        lbOverlay.onclick = function (e) {
+            if (e.target === lbOverlay) closeLightbox();
+        };
+    }
+
+    document.addEventListener("keydown", function (e) {
+        if (_lbState.open) {
+            if (e.key === "Escape") { e.preventDefault(); closeLightbox(); }
+            else if (e.key === "ArrowLeft") { e.preventDefault(); stepLightbox(-1); }
+            else if (e.key === "ArrowRight") { e.preventDefault(); stepLightbox(1); }
+            return;
+        }
+        if (e.key === "Escape") {
+            closeFloatingPanels();
+            closeEmojiPopup();
+            toggleSearchDropdown(false);
+        }
+    });
+
+    document.addEventListener("paste", function (e) {
+        var cd = e.clipboardData;
+        if (!cd || !cd.items) return;
+        var imgFiles = [];
+        for (var i = 0; i < cd.items.length; i++) {
+            var it = cd.items[i];
+            if (it.kind === "file" && it.type && it.type.indexOf("image/") === 0) {
+                var f = it.getAsFile();
+                if (f) imgFiles.push(f);
+            }
+        }
+        if (imgFiles.length > 0) {
+            e.preventDefault();
+            switchInputTab("qr");
+            showNotice("📷 已捕获剪贴板图片，正在识别二维码…", "ok");
+            processQrFiles(imgFiles);
+        }
+    });
 });
 
 /* ============================================================
