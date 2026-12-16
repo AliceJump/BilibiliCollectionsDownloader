@@ -7,8 +7,6 @@
 
 从 B 站收藏集中一键下载视频和图片 | 支持多种使用模式 | 开箱即用
 
-</div>
-
 ---
 
 ## 使用模式
@@ -61,17 +59,17 @@ python app.py
 ### 使用步骤
 
 ```bash
-# 1. 安装依赖
-pip install flask requests bilibili-api-python
-# 或
-pip install -r requirements.txt
+# 1. 安装轻量 Web 依赖（不含 pywebview 等桌面端包）
+pip install -r requirements-web.txt
 
-# 2. 启动服务器
-python server.py
+# 2. 本地开发启动
+python run_web.py
 
-# 3. 访问
-# 浏览器打开：http://127.0.0.1:5000
+# 3. 公网服务器生产部署（Gunicorn + 公网只读安全模式，兼容任意反代子路径如 /bili）
+BILI_PUBLIC_MODE=1 gunicorn -w 2 -k gthread --threads 8 -b 127.0.0.1:5000 server:app
 ```
+
+> **公网安全说明**：设置 `BILI_PUBLIC_MODE=1` 后会自动禁用服务端本地落盘接口（`/api/save_*` 与 `POST /api/available_act_ids`），同时 `/api/proxy_img` 与 `/api/resolve_url` 内置 B 站官方域名白名单与公网 IP 逐跳校验以阻断 SSRF。
 
 ---
 
@@ -152,8 +150,9 @@ python server.py
 ├── templates/
 │   └── index.html            # Flask 模板页
 ├── web.py                    # 旧版模板示例（未作为主入口）
-├── requirements.txt          # 运行时依赖
-├── dev-requirements.txt      # 开发依赖
+├── requirements.txt          # 完整运行时依赖（桌面端 + Web）
+├── requirements-web.txt      # 轻量服务端/Web 依赖（含 Linux Gunicorn）
+├── dev-requirements.txt      # 开发打包依赖
 ├── start.bat                 # 启动器（调用 start.ps1）
 ├── start.ps1                 # 启动菜单脚本（PowerShell）
 ├── downloads/                # 应用模式压缩包保存目录（自动创建）

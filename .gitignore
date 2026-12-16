@@ -4,24 +4,27 @@ __pycache__/
 *.pyo
 *.pyd
 /server.conf
+
 # Distribution / build
 dist/
 build/
+artifacts/
 *.egg-info/
+*.tar.gz
 
 # Virtual environments
 .venv/
 venv/
+venvsource/
 env/
+
+# Runtime outputs & local configs
 downloads/
-# Runtime logs
 logs/
-
-# IDE
-.idea/
-
-# OS
-.DS_Store
-Thumbs.db
 configs/
 DEPLOY_GUIDE.md
+
+# IDE & OS
+.idea/
+.DS_Store
+Thumbs.db

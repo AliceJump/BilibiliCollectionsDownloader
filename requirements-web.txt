@@ -1,0 +1,5 @@
+flask>=3.0
+bilibili-api-python>=17.0
+requests>=2.28
+httpx>=0.28.1
+gunicorn>=22.0; sys_platform != "win32"

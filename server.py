@@ -1,29 +1,113 @@
+import hashlib
+import ipaddress
+import json
+import logging
 import mimetypes
 import os
-import logging
-import hashlib
-import json
-import re
-import time
 import random
+import re
+import socket
+import sys
+import threading
+import time
 from datetime import datetime
-from urllib.parse import quote, urlparse, unquote
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 import requests as req_lib
-from flask import Flask, Response, jsonify, request, send_file
+from flask import Flask, Response, jsonify, request
 
-from bilibili_api import sync, ResponseCodeException, NetworkException
+from bilibili_api import NetworkException, ResponseCodeException, sync
 from bilibili_api.garb import DLC
 from bilibili_api.utils.network import Api
 from bilibili_api.utils.utils import get_api
 
-app = Flask(__name__)
+if getattr(sys, "frozen", False):
+    ROOT_DIR = os.path.dirname(os.path.abspath(sys.executable))
+    BUNDLE_DIR = getattr(sys, "_MEIPASS", ROOT_DIR)
+else:
+    ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+    BUNDLE_DIR = ROOT_DIR
 
-_GARB_API = get_api("garb")
 APP_NAME = "biliCollectionDownloader"
 
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_host_env(name: str, defaults: tuple[str, ...]) -> tuple[str, ...]:
+    extra_raw = os.environ.get(name, "").strip()
+    if not extra_raw:
+        return defaults
+    merged = list(defaults)
+    for part in extra_raw.split(","):
+        host = part.strip().lower().lstrip(".")
+        if host and host not in merged:
+            merged.append(host)
+    return tuple(merged)
+
+
+# 公网部署模式（BILI_PUBLIC_MODE=1 时默认关闭本地写盘接口，收敛上传体积）
+PUBLIC_MODE = _env_flag("BILI_PUBLIC_MODE", False)
+ENABLE_LOCAL_SAVE = _env_flag("BILI_ENABLE_LOCAL_SAVE", not PUBLIC_MODE)
+ENABLE_ACT_ID_WRITE = _env_flag("BILI_ENABLE_ACT_ID_WRITE", not PUBLIC_MODE)
+MAX_UPLOAD_MB = max(1, int(os.environ.get("BILI_MAX_UPLOAD_MB", "16" if PUBLIC_MODE else "512")))
+MAX_SINGLE_DOWNLOAD_BYTES = max(1, int(os.environ.get("BILI_MAX_DOWNLOAD_MB", "512"))) * 1024 * 1024
+
+_ALLOWED_MEDIA_HOST_SUFFIXES = _parse_host_env(
+    "BILI_ALLOWED_MEDIA_HOSTS",
+    (
+        "hdslb.com",
+        "bilivideo.com",
+        "bilivideo.cn",
+        "bilibili.com",
+        "biliimg.com",
+        "akamaized.net",
+    ),
+)
+
+_ALLOWED_RESOLVE_HOST_SUFFIXES = _parse_host_env(
+    "BILI_ALLOWED_RESOLVE_HOSTS",
+    (
+        "b23.tv",
+        "bili2233.cn",
+        "bilibili.com",
+        "biligame.com",
+        "hdslb.com",
+    ),
+)
+
+app = Flask(__name__, static_folder=os.path.join(BUNDLE_DIR, "static"))
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
+
+_GARB_API = get_api("garb")
+
+
+def _compute_asset_version() -> str:
+    hasher = hashlib.sha256()
+    for rel in ("static/style.css", "static/app.js"):
+        full_path = os.path.join(BUNDLE_DIR, rel)
+        if os.path.isfile(full_path):
+            try:
+                with open(full_path, "rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+            except Exception:
+                pass
+    digest = hasher.hexdigest()[:10]
+    return digest or "1"
+
+
+_ASSET_VERSION = _compute_asset_version()
+
 # ============================================================
-# B站 API 安全请求层（防 412 风控）
+# B站 API 安全请求层（防 412 风控 + 多线程限速锁）
 # ============================================================
 
 BILI_HEADERS = {
@@ -43,11 +127,7 @@ BILI_COOKIES = {
 
 # 如果没有环境变量则尝试从文件读取
 if not BILI_COOKIES["SESSDATA"]:
-    cookie_file = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "configs",
-    "bili_cookies.json"
-)
+    cookie_file = os.path.join(ROOT_DIR, "configs", "bili_cookies.json")
     if os.path.exists(cookie_file):
         try:
             with open(cookie_file, "r", encoding="utf-8") as f:
@@ -59,19 +139,22 @@ if not BILI_COOKIES["SESSDATA"]:
 _bili_session = req_lib.Session()
 _bili_session.headers.update(BILI_HEADERS)
 
-# 请求间隔控制（防止触发风控）
+# 请求间隔控制（防止多线程并发触发风控）
+_rate_limit_lock = threading.Lock()
 _last_request_time = 0.0
 _MIN_REQUEST_INTERVAL = 0.8  # 最短 800ms 一个请求
 
 
 def _bili_rate_limit():
-    """请求限速：确保请求间隔不小于 _MIN_REQUEST_INTERVAL 秒"""
+    """线程安全的请求限速：确保全局请求间隔不小于 _MIN_REQUEST_INTERVAL 秒"""
     global _last_request_time
-    elapsed = time.time() - _last_request_time
-    if elapsed < _MIN_REQUEST_INTERVAL:
-        sleep_time = _MIN_REQUEST_INTERVAL - elapsed + random.uniform(0, 0.3)
-        time.sleep(sleep_time)
-    _last_request_time = time.time()
+    with _rate_limit_lock:
+        now = time.monotonic()
+        elapsed = now - _last_request_time
+        if elapsed < _MIN_REQUEST_INTERVAL:
+            sleep_time = _MIN_REQUEST_INTERVAL - elapsed + random.uniform(0, 0.3)
+            time.sleep(sleep_time)
+        _last_request_time = time.monotonic()
 
 
 def _is_412_response(resp):
@@ -154,74 +237,172 @@ def safe_request(func, fallback_msg="请求失败"):
         return None
 
 
-# ====== 图片代理接口 ======
+# ============================================================
+# 出站 URL 安全校验（防 SSRF / 内网探测 / 重定向绕过）
+# ============================================================
+
+
+class OutboundUrlError(ValueError):
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _host_matches_allowlist(hostname: str, allowed_suffixes: tuple[str, ...]) -> bool:
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    for suffix in allowed_suffixes:
+        sfx = suffix.lower().lstrip(".")
+        if host == sfx or host.endswith("." + sfx):
+            return True
+    return False
+
+
+def _assert_public_url(raw_url: str, allowed_suffixes: tuple[str, ...]) -> str:
+    url = (raw_url or "").strip()
+    if not url:
+        raise OutboundUrlError("缺少或错误的 url 参数", 400)
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise OutboundUrlError("url 必须以 http:// 或 https:// 开头", 400)
+
+    if parsed.username or parsed.password:
+        raise OutboundUrlError("url 不允许包含认证信息", 400)
+
+    hostname = parsed.hostname
+    if not hostname:
+        raise OutboundUrlError("url 缺少有效主机名", 400)
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise OutboundUrlError("url 端口无效", 400) from exc
+
+    if port not in (None, 80, 443):
+        raise OutboundUrlError("不允许访问非标准端口", 403)
+
+    if not _host_matches_allowlist(hostname, allowed_suffixes):
+        raise OutboundUrlError(f"不允许访问该域名: {hostname}", 403)
+
+    effective_port = port or (443 if parsed.scheme == "https" else 80)
+    try:
+        addr_infos = socket.getaddrinfo(hostname, effective_port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise OutboundUrlError("目标域名解析失败", 502) from exc
+
+    if not addr_infos:
+        raise OutboundUrlError("目标域名无可用地址", 502)
+
+    for info in addr_infos:
+        ip_str = info[4][0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        if (
+            not ip_obj.is_global
+            or ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise OutboundUrlError("目标地址受限，拒绝访问内网或保留地址", 403)
+
+    return url
+
+
+def _safe_outbound_request(
+    method: str,
+    raw_url: str,
+    allowed_suffixes: tuple[str, ...],
+    *,
+    headers: dict | None = None,
+    stream: bool = False,
+    timeout=10,
+    max_redirects: int = 5,
+):
+    current_url = _assert_public_url(raw_url, allowed_suffixes)
+    current_method = method.upper()
+
+    for _ in range(max_redirects + 1):
+        resp = req_lib.request(
+            current_method,
+            current_url,
+            headers=headers,
+            stream=stream,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location")
+            if location:
+                next_url = urljoin(current_url, location.strip())
+                resp.close()
+                current_url = _assert_public_url(next_url, allowed_suffixes)
+                if resp.status_code == 303 and current_method not in ("GET", "HEAD"):
+                    current_method = "GET"
+                continue
+        return resp, current_url
+
+    raise OutboundUrlError("重定向次数过多", 502)
+
+
+def _build_content_disposition(filename: str) -> str:
+    """构造兼容 WSGI Latin-1 头部规范的 RFC 5987 Content-Disposition。"""
+    clean_name = (filename or "resource.bin").replace('"', "").replace("\r", "").replace("\n", "")
+    ascii_fallback = re.sub(r"[^\x20-\x7E]", "_", clean_name).strip() or "resource.bin"
+    try:
+        clean_name.encode("ascii")
+        return f'inline; filename="{ascii_fallback}"'
+    except UnicodeEncodeError:
+        encoded = quote(clean_name, safe="")
+        return f"inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+
+
+# ====== 图片/媒体代理接口 ======
+
 
 @app.route("/api/proxy_img")
 def proxy_img():
     """
-    代理图片请求，解决B站图片 Referer 防盗链问题。
-    同时保留原始文件名，避免浏览器保存成 proxy_img.png
-
-    用法：
-        /api/proxy_img?url=xxx
+    代理 B 站图片/媒体请求，解决 Referer 防盗链问题。
+    仅允许 B 站官方 CDN 白名单域名并拦截所有内网/保留 IP。
     """
-
     url = request.args.get("url", "").strip()
-
-    if not url or not (url.startswith("http://") or url.startswith("https://")):
-        return jsonify({
-            "code": -1,
-            "message": "缺少或错误的url参数"
-        }), 400
 
     try:
         headers = {
             "Referer": "https://www.bilibili.com/",
-            "User-Agent": _RESOLVE_HEADERS["User-Agent"]
+            "User-Agent": _RESOLVE_HEADERS["User-Agent"],
         }
         range_header = request.headers.get("Range")
         if range_header:
             headers["Range"] = range_header
 
-        resp = req_lib.get(
+        resp, final_url = _safe_outbound_request(
+            "GET",
             url,
+            _ALLOWED_MEDIA_HOST_SUFFIXES,
             headers=headers,
             stream=True,
-            timeout=(10, 60)
+            timeout=(10, 60),
         )
 
         if resp.status_code >= 400:
             resp.close()
-            return jsonify({
-                "code": -1,
-                "message": "图片代理失败"
-            }), 502
+            return jsonify({"code": -1, "message": "图片代理失败"}), 502
 
         # 原样转发字节，避免解码后和 Content-Length / Content-Encoding 不一致
         resp.raw.decode_content = False
 
-        # Content-Type
         content_type = resp.headers.get("Content-Type")
-
         if not content_type:
-            ext = url.split("?")[0].split(".")[-1].lower()
-            content_type = (
-                mimetypes.guess_type("file." + ext)[0]
-                or "application/octet-stream"
-            )
+            ext = final_url.split("?")[0].split(".")[-1].lower()
+            content_type = mimetypes.guess_type("file." + ext)[0] or "application/octet-stream"
 
-        # =========================
-        # 提取原始文件名
-        # =========================
-
-        parsed = urlparse(url)
-
-        filename = os.path.basename(parsed.path)
-
-        # URL 解码
-        filename = unquote(filename).replace('"', "").replace("\r", "").replace("\n", "")
-
-        # 防止空文件名
+        parsed = urlparse(final_url)
+        filename = unquote(os.path.basename(parsed.path)).replace('"', "").replace("\r", "").replace("\n", "")
         if not filename:
             ext = mimetypes.guess_extension(content_type.split(";")[0].strip()) or ".bin"
             filename = f"resource{ext}"
@@ -237,12 +418,11 @@ def proxy_img():
                 resp.close()
 
         out_headers = {
-            # inline = 浏览器内显示
-            # attachment = 强制下载
-            "Content-Disposition": f'inline; filename="{filename}"',
+            "Content-Disposition": _build_content_disposition(filename),
             "Accept-Ranges": resp.headers.get("Accept-Ranges", "bytes"),
+            "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
         }
-        for hop in ("Content-Length", "Content-Range", "Content-Encoding"):
+        for hop in ("Content-Length", "Content-Range", "Content-Encoding", "ETag", "Last-Modified"):
             value = resp.headers.get(hop)
             if value:
                 out_headers[hop] = value
@@ -255,25 +435,24 @@ def proxy_img():
             direct_passthrough=True,
         )
 
+    except OutboundUrlError as e:
+        LOGGER.warning(f"拒绝代理 URL: {url!r} | {e}")
+        return jsonify({"code": -1, "message": str(e)}), e.status_code
     except Exception as e:
-        LOGGER.error(
-            f"图片代理失败: {url} | {e}",
-            exc_info=True
-        )
+        LOGGER.error(f"图片代理失败: {url} | {e}", exc_info=True)
+        return jsonify({"code": -1, "message": "图片代理失败"}), 502
 
-        return jsonify({
-            "code": -1,
-            "message": "图片代理失败"
-        }), 502
-# ====== 日志管理（与 main.py 保持一致）======
+
+# ====== 日志管理 ======
+
 
 class LazyErrorHandler(logging.Handler):
     """延迟创建错误日志文件，只有有错误时才创建"""
 
-    def __init__(self, app_name, log_dir="logs"):
+    def __init__(self, app_name, log_dir=None):
         super().__init__(level=logging.ERROR)
         self.app_name = app_name
-        self.log_dir = log_dir
+        self.log_dir = log_dir or os.path.join(ROOT_DIR, "logs")
         self.handler = None
 
     def emit(self, record):
@@ -284,16 +463,17 @@ class LazyErrorHandler(logging.Handler):
             self.handler = logging.FileHandler(err_file, encoding="utf-8")
             formatter = logging.Formatter(
                 "[%(asctime)s] [%(levelname)s] %(message)s",
-                datefmt="%Y-%m-%d %H:%M:%S"
+                datefmt="%Y-%m-%d %H:%M:%S",
             )
             self.handler.setFormatter(formatter)
         self.handler.emit(record)
 
 
-def setup_logger(app_name: str, log_dir="logs"):
-    os.makedirs(log_dir, exist_ok=True)
+def setup_logger(app_name: str, log_dir=None):
+    resolved_log_dir = log_dir or os.path.join(ROOT_DIR, "logs")
+    os.makedirs(resolved_log_dir, exist_ok=True)
     date_str = datetime.now().strftime("%Y-%m-%d")
-    log_file = os.path.join(log_dir, f"{app_name}_{date_str}.log")
+    log_file = os.path.join(resolved_log_dir, f"{app_name}_{date_str}.log")
 
     logger = logging.getLogger(app_name)
     logger.setLevel(logging.DEBUG)
@@ -301,7 +481,7 @@ def setup_logger(app_name: str, log_dir="logs"):
 
     formatter = logging.Formatter(
         "[%(asctime)s] [%(levelname)s] %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S"
+        datefmt="%Y-%m-%d %H:%M:%S",
     )
 
     console_handler = logging.StreamHandler()
@@ -312,7 +492,7 @@ def setup_logger(app_name: str, log_dir="logs"):
     file_handler.setLevel(logging.INFO)
     file_handler.setFormatter(formatter)
 
-    lazy_error_handler = LazyErrorHandler(app_name, log_dir)
+    lazy_error_handler = LazyErrorHandler(app_name, resolved_log_dir)
 
     if not logger.handlers:
         logger.addHandler(console_handler)
@@ -327,16 +507,13 @@ LOGGER = setup_logger(APP_NAME)
 
 # ====== 通过 bilibili-api 库查询收藏集分组参数 ======
 
+
 def get_lottery_params_by_act_id(act_id):
     """
     调用 bilibili-api 库的 DLC.get_info()，根据 act_id 获取该活动下所有分组的 lottery_id。
     使用 /x/vas/dlc_act/act/basic 接口，无需凭据或浏览器依赖。
-    返回: (params_list, error_message)
-      - 成功: ([{"act_id": ..., "lottery_id": ...}, ...], None)
-      - 失败: (None, "错误说明")
     """
     try:
-        # 限速：bilibili_api 内部也有自己的网络层，加延迟减少 412
         _bili_rate_limit()
         LOGGER.info(f"正在查询收藏集信息: act_id={act_id}")
         dlc = DLC(int(act_id))
@@ -354,11 +531,13 @@ def get_lottery_params_by_act_id(act_id):
             lot_id = lottery.get("lottery_id")
             goods_id = lottery.get("goods_id") or ""
             if lot_id:
-                params_list.append({
-                    "act_id": str(act_id),
-                    "lottery_id": str(lot_id),
-                    "goods_id": str(goods_id),
-                })
+                params_list.append(
+                    {
+                        "act_id": str(act_id),
+                        "lottery_id": str(lot_id),
+                        "goods_id": str(goods_id),
+                    }
+                )
                 LOGGER.info(f"提取参数: act_id={act_id}, lottery_id={lot_id}, goods_id={goods_id}")
 
         if not params_list:
@@ -380,8 +559,10 @@ def get_lottery_params_by_act_id(act_id):
 # ====== Flask 路由 ======
 
 _BILI_FETCH_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
     "Referer": "https://www.bilibili.com/",
 }
 
@@ -390,7 +571,6 @@ def _fetch_suit_components(item_id: int) -> list:
     """
     调用 B 站装扮组件接口查询表情包等附加资源。
     https://api.bilibili.com/x/garb/v2/user/suit/benefit?item_id={id}&part=emoji_package
-    返回: [{"type": "emoji", "name": ..., "images": {"static": ..., "gif": ...}}, ...]
     """
     try:
         _bili_rate_limit()
@@ -403,36 +583,38 @@ def _fetch_suit_components(item_id: int) -> list:
             return []
         d = data["data"]
         items = []
-        # Emoji from properties.item_emoji_list
         prop_emoji = d.get("properties", {}).get("item_emoji_list")
         if prop_emoji:
             try:
                 emoji_list = json.loads(prop_emoji) if isinstance(prop_emoji, str) else prop_emoji
                 for em in emoji_list:
-                    items.append({
-                        "type": "emoji",
-                        "name": em.get("name", ""),
-                        "images": {
-                            "static": em.get("image", ""),
-                            "gif": em.get("image_gif", ""),
-                            "webp": em.get("image_webp", ""),
+                    items.append(
+                        {
+                            "type": "emoji",
+                            "name": em.get("name", ""),
+                            "images": {
+                                "static": em.get("image", ""),
+                                "gif": em.get("image_gif", ""),
+                                "webp": em.get("image_webp", ""),
+                            },
                         }
-                    })
+                    )
             except Exception:
                 pass
-        # Emoji from suit_items.emoji
         suit_emoji = d.get("suit_items", {}).get("emoji", [])
         for em in suit_emoji:
             props = em.get("properties", {})
-            items.append({
-                "type": "emoji",
-                "name": em.get("name", ""),
-                "images": {
-                    "static": props.get("image", ""),
-                    "gif": props.get("image_gif", ""),
-                    "webp": props.get("image_webp", ""),
+            items.append(
+                {
+                    "type": "emoji",
+                    "name": em.get("name", ""),
+                    "images": {
+                        "static": props.get("image", ""),
+                        "gif": props.get("image_gif", ""),
+                        "webp": props.get("image_webp", ""),
+                    },
                 }
-            })
+            )
         return items
     except Exception:
         LOGGER.warning(f"获取表情包失败: item_id={item_id}", exc_info=True)
@@ -441,7 +623,14 @@ def _fetch_suit_components(item_id: int) -> list:
 
 @app.route("/")
 def index():
-    return send_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html"))
+    index_path = os.path.join(BUNDLE_DIR, "index.html")
+    with open(index_path, "r", encoding="utf-8") as fh:
+        html = fh.read().replace("__ASSET_VERSION__", _ASSET_VERSION)
+    return Response(
+        html,
+        mimetype="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @app.route("/api/fetch")
@@ -460,7 +649,6 @@ def fetch():
         return jsonify({"code": -1, "message": "act_id 和 lottery_id 必须为数字"}), 400
 
     try:
-        # 限速
         _bili_rate_limit()
         LOGGER.info(f"通过 bilibili-api 获取收藏集详情: act_id={act_id}, lottery_id={lottery_id}")
         api = _GARB_API["dlc"]["detail"]
@@ -469,7 +657,6 @@ def fetch():
         )
         LOGGER.info(f"收藏集详情获取成功: act_id={act_id}, lottery_id={lottery_id}")
 
-        # 如果提供了 goods_id，尝试获取表情包等附加资源
         if goods_id and goods_id.isdigit():
             try:
                 emoji_items = _fetch_suit_components(int(goods_id))
@@ -493,12 +680,7 @@ def fetch():
 
 @app.route("/api/get_params")
 def get_params():
-    """
-    根据 act_id 通过 bilibili-api 库查询收藏集基本信息，返回所有分组的 lottery_id。
-    参数:
-      act_id — 活动 ID（必填）
-    使用 /x/vas/dlc_act/act/basic 接口，无需凭据或浏览器依赖。
-    """
+    """根据 act_id 查询收藏集基本信息，返回所有分组的 lottery_id。"""
     act_id = request.args.get("act_id", "").strip()
 
     LOGGER.info(f"/api/get_params 收到请求: act_id={act_id!r}")
@@ -522,10 +704,7 @@ def get_params():
 
 @app.route("/api/search_collections")
 def search_collections():
-    """
-    按关键词搜索 B 站装扮商城中的收藏集活动。
-    参考 Collection-Down 的搜索逻辑，仅保留可转换为 act_id 的 dlc_act / ip 结果。
-    """
+    """按关键词搜索 B 站装扮商城中的收藏集活动。"""
     key_word = request.args.get("key_word", "").strip()
     page = request.args.get("page", "1").strip() or "1"
     LOGGER.info(f"/api/search_collections 收到请求: key_word={key_word!r}, page={page!r}")
@@ -574,19 +753,21 @@ def search_collections():
             if lottery_id.isdigit() and lottery_id != "0":
                 sub_ids = [lottery_id]
 
-        result_list.append({
-            "name": item.get("name") or act_id,
-            "act_id": act_id,
-            "type": item_type,
-            "sub_ids": sub_ids,
-            "cover": props.get("image_cover") or "",
-        })
+        result_list.append(
+            {
+                "name": item.get("name") or act_id,
+                "act_id": act_id,
+                "type": item_type,
+                "sub_ids": sub_ids,
+                "cover": props.get("image_cover") or "",
+            }
+        )
 
     return jsonify({"code": 0, "data": result_list})
 
 
 def _available_act_ids_path():
-    logs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+    logs_dir = os.path.join(ROOT_DIR, "logs")
     os.makedirs(logs_dir, exist_ok=True)
     return os.path.join(logs_dir, "available_act_ids.json")
 
@@ -611,9 +792,12 @@ def available_act_ids():
     if request.method == "GET":
         return jsonify({"code": 0, "data": _read_available_act_ids()})
 
+    if not ENABLE_ACT_ID_WRITE:
+        return jsonify({"code": -1, "message": "公网只读模式下已禁用服务端记录写入"}), 403
+
     payload = request.get_json(silent=True) or {}
     act_id = str(payload.get("act_id") or "").strip()
-    name = str(payload.get("name") or "").strip()
+    name = str(payload.get("name") or "").strip()[:120]
     if not act_id.isdigit() or act_id == "0":
         return jsonify({"code": -1, "message": "act_id 必须为正整数"}), 400
 
@@ -631,26 +815,27 @@ def available_act_ids():
         items.append({"act_id": act_id, "name": name or act_id, "created_at": now, "updated_at": now})
 
     items.sort(key=lambda item: int(item.get("act_id") or 0))
-    with open(_available_act_ids_path(), "w", encoding="utf-8") as f:
+    target_path = _available_act_ids_path()
+    tmp_path = target_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(items, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, target_path)
 
     return jsonify({"code": 0, "data": {"act_id": act_id, "count": len(items)}})
 
 
 _RESOLVE_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
     "Referer": "https://www.bilibili.com/",
 }
 
 
 @app.route("/api/check_login")
 def check_login():
-    """
-    检查当前是否已登录（是否有有效的 SESSDATA Cookie）。
-    返回:
-      {"code": 0, "data": {"logged_in": true/false}}
-    """
+    """检查当前是否已配置有效的 SESSDATA Cookie。"""
     sess = BILI_COOKIES.get("SESSDATA", "").strip()
     logged_in = bool(sess)
     LOGGER.info(f"/api/check_login: logged_in={logged_in}")
@@ -659,22 +844,13 @@ def check_login():
 
 @app.route("/api/check_act_id")
 def check_act_id():
-    """
-    快速检查单个 act_id 是否存在。
-    使用 requests.Session + Cookie + 完整请求头 + 重试机制，避免 412 风控。
-    参数:
-      act_id — 活动 ID（必填）
-    返回:
-      {"code": 0, "data": {"act_id": "...", "exists": true/false, "name": "..."}}
-      或 {"code": -1, "message": "..."}
-    """
+    """快速检查单个 act_id 是否存在。"""
     act_id = request.args.get("act_id", "").strip()
     LOGGER.info(f"/api/check_act_id 收到请求: act_id={act_id!r}")
 
     if not act_id or not act_id.isdigit():
         return jsonify({"code": -1, "message": "act_id 必须为数字"}), 400
 
-    # 使用 bilibili_api 的 DLC.get_info()（已内置必要请求头），配合限速防风控
     try:
         _bili_rate_limit()
         dlc = DLC(int(act_id))
@@ -683,20 +859,19 @@ def check_act_id():
         name = info.get("name") or info.get("title") or ""
         exists = len(lottery_list) > 0
         LOGGER.info(f"检查 act_id={act_id}: exists={exists}, name={name!r}")
-        return jsonify({
-            "code": 0,
-            "data": {
-                "act_id": act_id,
-                "exists": exists,
-                "name": name if exists else "",
+        return jsonify(
+            {
+                "code": 0,
+                "data": {
+                    "act_id": act_id,
+                    "exists": exists,
+                    "name": name if exists else "",
+                },
             }
-        })
+        )
     except ResponseCodeException as e:
         LOGGER.warning(f"act_id={act_id} 不存在: code={e.code}, msg={e.msg}")
-        return jsonify({
-            "code": 0,
-            "data": {"act_id": act_id, "exists": False, "name": ""}
-        })
+        return jsonify({"code": 0, "data": {"act_id": act_id, "exists": False, "name": ""}})
     except NetworkException as e:
         err_str = str(e)
         if "412" in err_str or "状态码：412" in err_str:
@@ -712,10 +887,8 @@ def check_act_id():
 @app.route("/api/resolve_url")
 def resolve_url():
     """
-    跟随 HTTP 重定向，返回最终落地 URL。
+    安全跟随 HTTP 重定向（逐跳校验 B 站短链白名单与公网 IP），返回最终落地 URL。
     供前端解析 b23.tv 等短链接，以提取 act_id。
-    参数:
-      url — 待解析的 URL（必填，必须以 http:// 或 https:// 开头）
     """
     url = request.args.get("url", "").strip()
     LOGGER.info(f"/api/resolve_url 收到请求: url={url!r}")
@@ -723,20 +896,33 @@ def resolve_url():
     if not url:
         return jsonify({"code": -1, "message": "缺少参数 url"}), 400
 
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return jsonify({"code": -1, "message": "url 必须以 http:// 或 https:// 开头"}), 400
-
     try:
-        resp = req_lib.head(
+        resp, final_url = _safe_outbound_request(
+            "HEAD",
             url,
-            allow_redirects=True,
-            timeout=10,
+            _ALLOWED_RESOLVE_HOST_SUFFIXES,
             headers=_RESOLVE_HEADERS,
+            stream=False,
+            timeout=10,
         )
-        final_url = resp.url
+        status_code = resp.status_code
+        resp.close()
+        if status_code in (403, 405):
+            resp, final_url = _safe_outbound_request(
+                "GET",
+                url,
+                _ALLOWED_RESOLVE_HOST_SUFFIXES,
+                headers=_RESOLVE_HEADERS,
+                stream=True,
+                timeout=10,
+            )
+            resp.close()
+
         LOGGER.info(f"URL 解析成功: {url!r} → {final_url!r}")
         return jsonify({"code": 0, "url": final_url})
+    except OutboundUrlError as e:
+        LOGGER.warning(f"拒绝解析短链: {url!r} | {e}")
+        return jsonify({"code": -1, "message": str(e)}), e.status_code
     except req_lib.exceptions.Timeout:
         LOGGER.error(f"URL 解析超时: {url!r}")
         return jsonify({"code": -1, "message": "请求超时，请稍后重试"}), 504
@@ -745,42 +931,18 @@ def resolve_url():
         return jsonify({"code": -1, "message": "URL 解析失败"}), 502
 
 
-@app.route("/api/save_zip", methods=["POST"])
-def save_zip():
-    """
-    接收前端上传的 ZIP 文件并保存到应用的 `downloads` 目录。
-    前端应提交 multipart/form-data，字段名为 `file`，可选 `filename`。
-    返回 JSON: {code:0, path: saved_path}
-    """
-    try:
-        file = request.files.get("file")
-        filename = request.form.get("filename") or (file.filename if file else None) or "archive.zip"
+# ============================================================
+# 桌面应用模式本地落盘接口（公网模式下默认禁用）
+# ============================================================
 
-        # 安全化文件名
-        filename = re.sub(r'[<>:"/\\|?*]', '_', filename)
-        filename = filename.strip() or 'archive.zip'
-
-        save_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
-        os.makedirs(save_dir, exist_ok=True)
-        save_path = os.path.join(save_dir, filename)
-
-        if file:
-            file.save(save_path)
-        else:
-            # 如果没有 multipart 文件，尝试写入原始请求体
-            with open(save_path, "wb") as fh:
-                fh.write(request.get_data())
-
-        LOGGER.info(f"已保存压缩包: {save_path}")
-        return jsonify({"code": 0, "path": save_path})
-    except Exception as e:
-        LOGGER.error("保存 ZIP 失败", exc_info=True)
-        return jsonify({"code": -1, "message": "保存失败"}), 500
+_hash_cache_lock = threading.Lock()
+# key: abs_path -> (st_size, st_mtime_ns, sha256_hex)
+_FILE_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
 
 
 def _sanitize_name(name: str, default_name: str) -> str:
-    value = (name or "").strip()
-    value = re.sub(r'[<>:"/\\|?*]', '_', value)
+    value = os.path.basename((name or "").strip())
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value)
     value = value.strip(" .")
     return value or default_name
 
@@ -798,26 +960,83 @@ def _unique_file_path(dir_path: str, filename: str) -> str:
 def _sha256_file(file_path: str) -> str:
     hasher = hashlib.sha256()
     with open(file_path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(8192), b""):
+        for chunk in iter(lambda: fh.read(65536), b""):
             if chunk:
                 hasher.update(chunk)
     return hasher.hexdigest()
 
 
-def _find_duplicate_by_hash(dir_path: str, file_hash: str, exclude_path: str = "") -> str:
+def _get_cached_sha256(file_path: str, st_size: int, st_mtime_ns: int) -> str:
+    abs_path = os.path.abspath(file_path)
+    with _hash_cache_lock:
+        cached = _FILE_HASH_CACHE.get(abs_path)
+        if cached and cached[0] == st_size and cached[1] == st_mtime_ns:
+            return cached[2]
+
+    digest = _sha256_file(abs_path)
+    with _hash_cache_lock:
+        if len(_FILE_HASH_CACHE) > 8192:
+            _FILE_HASH_CACHE.clear()
+        _FILE_HASH_CACHE[abs_path] = (st_size, st_mtime_ns, digest)
+    return digest
+
+
+def _find_duplicate_by_hash(
+    dir_path: str,
+    file_hash: str,
+    file_size: int | None = None,
+    exclude_path: str = "",
+) -> str:
+    """先按文件字节大小快速过滤，大小一致时才读取缓存或计算 SHA-256。"""
     exclude_abs = os.path.abspath(exclude_path) if exclude_path else ""
-    for name in os.listdir(dir_path):
-        candidate = os.path.join(dir_path, name)
-        if not os.path.isfile(candidate):
+    try:
+        entries = list(os.scandir(dir_path))
+    except OSError:
+        return ""
+
+    for entry in entries:
+        if not entry.is_file():
             continue
-        if exclude_abs and os.path.abspath(candidate) == exclude_abs:
+        candidate_abs = os.path.abspath(entry.path)
+        if exclude_abs and candidate_abs == exclude_abs:
             continue
         try:
-            if _sha256_file(candidate) == file_hash:
-                return candidate
+            st = entry.stat()
+            if file_size is not None and st.st_size != file_size:
+                continue
+            if _get_cached_sha256(candidate_abs, st.st_size, st.st_mtime_ns) == file_hash:
+                return entry.path
         except Exception:
             continue
     return ""
+
+
+@app.route("/api/save_zip", methods=["POST"])
+def save_zip():
+    """接收前端上传的 ZIP 文件并保存到本地应用的 `downloads` 目录（仅桌面/本地模式开启）。"""
+    if not ENABLE_LOCAL_SAVE:
+        return jsonify({"code": -1, "message": "公网只读模式下已禁用服务端本地落盘"}), 403
+
+    try:
+        file = request.files.get("file")
+        raw_name = request.form.get("filename") or (file.filename if file else None) or "archive.zip"
+        filename = _sanitize_name(raw_name, "archive.zip")
+
+        save_dir = os.path.join(ROOT_DIR, "downloads")
+        os.makedirs(save_dir, exist_ok=True)
+        save_path = _unique_file_path(save_dir, filename)
+
+        if file:
+            file.save(save_path)
+        else:
+            with open(save_path, "wb") as fh:
+                fh.write(request.get_data())
+
+        LOGGER.info(f"已保存压缩包: {save_path}")
+        return jsonify({"code": 0, "path": save_path})
+    except Exception:
+        LOGGER.error("保存 ZIP 失败", exc_info=True)
+        return jsonify({"code": -1, "message": "保存失败"}), 500
 
 
 def _save_single_link(item: dict, root_dir: str) -> dict:
@@ -831,7 +1050,7 @@ def _save_single_link(item: dict, root_dir: str) -> dict:
         raise ValueError("item 不是对象")
 
     raw_url = (item.get("url") or "").strip()
-    if not raw_url or not (raw_url.startswith("http://") or raw_url.startswith("https://")):
+    if not raw_url:
         raise ValueError("url 无效")
 
     item_type = (item.get("type") or "").strip()
@@ -841,64 +1060,101 @@ def _save_single_link(item: dict, root_dir: str) -> dict:
     target_dir = os.path.join(root_dir, collection_name, folder_name)
     os.makedirs(target_dir, exist_ok=True)
 
-    parsed_url = urlparse(raw_url)
-    raw_basename = os.path.basename(parsed_url.path)
-    fallback_name = unquote(raw_basename) if raw_basename else "resource.bin"
-    file_name = _sanitize_name(item.get("filename") or "", fallback_name)
-    save_path = _unique_file_path(target_dir, file_name)
-
     headers = {
         "Referer": "https://www.bilibili.com/",
         "User-Agent": _RESOLVE_HEADERS["User-Agent"],
     }
 
-    with req_lib.get(raw_url, headers=headers, stream=True, timeout=(8, 30)) as resp:
-        resp.raise_for_status()
-        hasher = hashlib.sha256()
-        with open(save_path, "wb") as fh:
-            for chunk in resp.iter_content(chunk_size=8192):
-                if chunk:
-                    fh.write(chunk)
-                    hasher.update(chunk)
+    resp, final_url = _safe_outbound_request(
+        "GET",
+        raw_url,
+        _ALLOWED_MEDIA_HOST_SUFFIXES,
+        headers=headers,
+        stream=True,
+        timeout=(8, 60),
+    )
 
-    content_hash = hasher.hexdigest()
-    duplicated_path = _find_duplicate_by_hash(target_dir, content_hash, save_path)
-    if duplicated_path:
+    parsed_url = urlparse(final_url)
+    raw_basename = os.path.basename(parsed_url.path)
+    fallback_name = unquote(raw_basename) if raw_basename else "resource.bin"
+    file_name = _sanitize_name(item.get("filename") or "", fallback_name)
+    save_path = _unique_file_path(target_dir, file_name)
+    temp_path = f"{save_path}.{os.getpid()}.{threading.get_ident()}.part"
+
+    written_bytes = 0
+    hasher = hashlib.sha256()
+    try:
+        with resp:
+            resp.raise_for_status()
+            content_len = resp.headers.get("Content-Length")
+            if content_len and content_len.isdigit() and int(content_len) > MAX_SINGLE_DOWNLOAD_BYTES:
+                raise ValueError("远程文件体积超出单文件下载上限")
+
+            with open(temp_path, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        written_bytes += len(chunk)
+                        if written_bytes > MAX_SINGLE_DOWNLOAD_BYTES:
+                            raise ValueError("远程文件体积超出单文件下载上限")
+                        fh.write(chunk)
+                        hasher.update(chunk)
+
+        content_hash = hasher.hexdigest()
+        duplicated_path = _find_duplicate_by_hash(target_dir, content_hash, written_bytes, save_path)
+        if duplicated_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+            return {
+                "code": 0,
+                "path": duplicated_path,
+                "filename": os.path.basename(duplicated_path),
+                "hash": content_hash,
+                "duplicate": True,
+            }
+
+        os.replace(temp_path, save_path)
         try:
-            os.remove(save_path)
-        except Exception:
+            st = os.stat(save_path)
+            with _hash_cache_lock:
+                _FILE_HASH_CACHE[os.path.abspath(save_path)] = (st.st_size, st.st_mtime_ns, content_hash)
+        except OSError:
             pass
+
         return {
             "code": 0,
-            "path": duplicated_path,
-            "filename": os.path.basename(duplicated_path),
+            "path": save_path,
+            "filename": os.path.basename(save_path),
             "hash": content_hash,
-            "duplicate": True,
+            "duplicate": False,
         }
-
-    return {
-        "code": 0,
-        "path": save_path,
-        "filename": os.path.basename(save_path),
-        "hash": content_hash,
-        "duplicate": False,
-    }
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
 
 @app.route("/api/save_file", methods=["POST"])
 def save_file():
-    """
-    应用模式保存单个文件，供前端逐个调用实现实时进度展示。
-    """
+    """应用模式保存单个文件，供前端逐个调用实现实时进度展示。"""
+    if not ENABLE_LOCAL_SAVE:
+        return jsonify({"code": -1, "message": "公网只读模式下已禁用服务端本地落盘"}), 403
+
     payload = request.get_json(silent=True) or {}
     item = payload.get("item")
-    root_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
+    root_dir = os.path.join(ROOT_DIR, "downloads")
     os.makedirs(root_dir, exist_ok=True)
 
     try:
         result = _save_single_link(item, root_dir)
         result["root_dir"] = root_dir
         return jsonify(result)
+    except OutboundUrlError as e:
+        LOGGER.warning(f"拒绝保存受限 URL: error={e}")
+        return jsonify({"code": -1, "message": str(e), "root_dir": root_dir}), e.status_code
     except Exception as e:
         LOGGER.error(f"保存单文件失败: error={e}", exc_info=True)
         return jsonify({"code": -1, "message": str(e), "root_dir": root_dir}), 500
@@ -906,17 +1162,17 @@ def save_file():
 
 @app.route("/api/save_files", methods=["POST"])
 def save_files():
-    """
-    应用模式批量下载并按目录保存文件。
-    目录结构：downloads/<合集名>/<类型目录>/<文件名>
-    """
+    """应用模式批量下载并按目录保存文件。"""
+    if not ENABLE_LOCAL_SAVE:
+        return jsonify({"code": -1, "message": "公网只读模式下已禁用服务端本地落盘"}), 403
+
     payload = request.get_json(silent=True) or {}
     links = payload.get("links") or []
 
     if not isinstance(links, list) or not links:
         return jsonify({"code": -1, "message": "缺少 links 参数"}), 400
 
-    root_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
+    root_dir = os.path.join(ROOT_DIR, "downloads")
     os.makedirs(root_dir, exist_ok=True)
 
     saved_count = 0
@@ -930,37 +1186,40 @@ def save_files():
             saved_count += 1
             if one.get("duplicate"):
                 duplicate_count += 1
-            results.append({
-                "index": i,
-                **one,
-            })
+            results.append({"index": i, **one})
         except Exception as e:
             failed_count += 1
             LOGGER.error(f"保存文件失败: index={i}, error={e}", exc_info=True)
-            results.append({
-                "index": i,
-                "code": -1,
-                "message": str(e),
-            })
+            results.append({"index": i, "code": -1, "message": str(e)})
 
     code = 0 if saved_count > 0 else -1
     message = "完成" if failed_count == 0 else f"部分失败: {failed_count}"
-    return jsonify({
-        "code": code,
-        "message": message,
-        "root_dir": root_dir,
-        "total": len(links),
-        "saved_count": saved_count,
-        "failed_count": failed_count,
-        "duplicate_count": duplicate_count,
-        "results": results,
-    })
+    return jsonify(
+        {
+            "code": code,
+            "message": message,
+            "root_dir": root_dir,
+            "total": len(links),
+            "saved_count": saved_count,
+            "failed_count": failed_count,
+            "duplicate_count": duplicate_count,
+            "results": results,
+        }
+    )
+
+
+def run_server():
+    host = os.environ.get("BILI_HOST") or ("127.0.0.1" if PUBLIC_MODE else "0.0.0.0")
+    port = int(os.environ.get("BILI_PORT", "5000"))
+    print(f"启动服务器：http://127.0.0.1:{port}/")
+    if host == "0.0.0.0":
+        try:
+            local_ip = socket.gethostbyname(socket.gethostname())
+            print(f"局域网访问：http://{local_ip}:{port}/  （请确保防火墙已放行 {port} 端口）")
+        except OSError:
+            pass
+    app.run(host=host, port=port, debug=False, threaded=True)
 
 
 if __name__ == "__main__":
-    import socket
-    hostname = socket.gethostname()
-    local_ip = socket.gethostbyname(hostname)
-    print(f"启动服务器：http://127.0.0.1:5000")
-    print(f"局域网访问：http://{local_ip}:5000/  （请确保防火墙已放行 5000 端口）")
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    run_server()

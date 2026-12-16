@@ -3,23 +3,22 @@ app.py — B 站收藏集下载器桌面客户端
 
 运行方式：
   python app.py           # 启动 pywebview 原生窗口（推荐）
-  python start.ps1        # Windows 便携包启动器
+  start.bat / start.ps1   # Windows 便携包启动器
 """
 
+import os
+import socket
 import sys
 import threading
-import socket
+import time
 
-# ── 正常 GUI 模式 ──────────────────────────────────────────────────────
-import os
+# 桌面客户端始终启用本地目录落盘能力
+os.environ.setdefault("BILI_PUBLIC_MODE", "0")
+os.environ.setdefault("BILI_ENABLE_LOCAL_SAVE", "1")
+os.environ.setdefault("BILI_ENABLE_ACT_ID_WRITE", "1")
+
 import webview
-from server import app as flask_app  # reuse existing Flask app
-
-
-def _resource_path(relative: str) -> str:
-    """Return absolute path, compatible with PyInstaller's --onefile bundle."""
-    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base, relative)
+from server import app as flask_app
 
 
 def _get_free_port() -> int:
@@ -31,7 +30,7 @@ def _get_free_port() -> int:
 
 def _start_flask(port: int) -> None:
     """Run Flask in a daemon thread so it exits when the main thread exits."""
-    flask_app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False)
+    flask_app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False, threaded=True)
 
 
 def main():
@@ -40,11 +39,16 @@ def main():
     flask_thread = threading.Thread(target=_start_flask, args=(port,), daemon=True)
     flask_thread.start()
 
-    # Give Flask a moment to bind before opening the window
-    import time
-    time.sleep(0.5)
+    # Wait briefly for loopback socket readiness
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.05)
 
-    window = webview.create_window(
+    webview.create_window(
         title="B 站收藏集下载器",
         url=f"http://127.0.0.1:{port}/?app=1",
         width=1100,
@@ -53,7 +57,6 @@ def main():
         min_size=(760, 560),
     )
 
-    # Use the EdgeChromium backend on Windows when available; fall back to default
     gui = "edgechromium" if sys.platform == "win32" else None
     webview.start(gui=gui)
 

@@ -6,20 +6,24 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>B 站收藏集下载器</title>
 
-    <!-- API_BASE 必须先定义，后续静态文件和 API 请求都依赖它 -->
+    <!-- API_BASE 与静态资源版本号：自动兼容任意反向代理子路径（如 /bili、/tools/bili） -->
     <script>
         window.API_BASE = (function () {
-            var p = location.pathname.replace(/\/+$/, '').split('/')[1];
-            return p === "bili" ? "/bili" : "";
+            var p = location.pathname.replace(/\/index\.html$/i, "").replace(/\/+$/, "");
+            return p === "" ? "" : p;
         })();
+        window.ASSET_VER = "__ASSET_VERSION__";
+        if (window.ASSET_VER.indexOf("__ASSET_") === 0) {
+            window.ASSET_VER = "1";
+        }
     </script>
 
-    <!-- CSS：通过 API_BASE 动态加载，适配 Apache 反代路径 -->
+    <!-- CSS：通过 API_BASE + 确定性内容哈希加载，兼顾反代路径与边缘缓存命中 -->
     <script>
         (function () {
             var css = document.createElement('link');
             css.rel = 'stylesheet';
-            css.href = window.API_BASE + '/static/style.css?v=' + Date.now();
+            css.href = window.API_BASE + '/static/style.css?v=' + encodeURIComponent(window.ASSET_VER);
             document.head.appendChild(css);
         })();
     </script>
@@ -279,11 +283,11 @@
     <!-- 回到顶部 -->
     <div class="back-top" id="back-top" onclick="window.scrollTo({top:0,behavior:'smooth'})" title="回到顶部">↑</div>
 
-    <!-- 主应用 JS：通过 API_BASE 动态加载，v2 新增表情包支持 -->
+    <!-- 主应用 JS：通过 API_BASE + 确定性内容哈希加载 -->
     <script>
         (function () {
             var js = document.createElement('script');
-            js.src = window.API_BASE + '/static/app.js?v=' + Date.now();
+            js.src = window.API_BASE + '/static/app.js?v=' + encodeURIComponent(window.ASSET_VER);
             js.defer = false;
             document.body.appendChild(js);
         })();

@@ -85,7 +85,7 @@ jobs:
           & $pythonExe -m pip install --upgrade pip
           & $pythonExe -m pip install -r requirements.txt
 
-          $requiredFiles = @("app.py", "server.py", "run_web.py", "web.py", "index.html", "requirements.txt", "README.md", "start.bat", "start.ps1")
+          $requiredFiles = @("app.py", "server.py", "run_web.py", "web.py", "index.html", "requirements.txt", "requirements-web.txt", "README.md", "start.bat", "start.ps1")
           foreach ($file in $requiredFiles) {
             if (-not (Test-Path $file)) {
               throw "Required file is missing: $file (expected in $PWD)"
@@ -93,6 +93,7 @@ jobs:
           }
 
           Copy-Item $requiredFiles -Destination $portableDir -Force
+          Copy-Item "static" -Destination (Join-Path $portableDir "static") -Recurse -Force
 
           $portableZip = Join-Path $artifactDir "BilibiliCollectionsDownloader-portable-windows.zip"
           if (Test-Path $portableZip) {
